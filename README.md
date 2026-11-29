@@ -1,9 +1,51 @@
 # CrateDigger
 
-Spotify playlist → Soulseek (via Nicotine+) → verified, Rekordbox-ready library. Runs locally on macOS
-(Apple Silicon); no paid APIs, accounts or cloud services.
+Turn a Spotify playlist into a clean, checked, Rekordbox-ready music library, using Nicotine+ (Soulseek).
+Runs on your own Mac. No paid services or accounts needed.
 
-## Install
+## Install on a Mac (one step)
+
+1. Open **Terminal** (press `⌘ Space`, type *Terminal*, press Return).
+2. Copy this line, paste it into Terminal and press Return:
+
+   ```bash
+   /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/vmihai2009-jpg/CrateDigger/main/install.sh)"
+   ```
+
+3. Type your Mac password if it asks (nothing shows while you type, that's normal), then wait 10 to 20 minutes.
+
+It installs everything: **CrateDigger**, **Nicotine+**, and the tools they need. Both apps end up in your
+Applications folder and open when it finishes. Then, one time only:
+
+4. In **Nicotine+**, log in (or create a free Soulseek account when it asks).
+5. In **Nicotine+**, open **Preferences → Plugins**, tick **CrateDigger Bridge**, and close the window.
+
+The dot on CrateDigger's Dashboard turns green when everything is connected. To update later, CrateDigger offers
+new versions by itself; running the line above again also works and keeps your library and settings.
+
+> **Heads-up: VPN safety switch.** The CrateDigger Bridge plugin only lets Nicotine+ connect to Soulseek while
+> **NordVPN** is on with a **Romania** exit server (and FortiClient VPN is off). Without that, Nicotine+ stays
+> disconnected. See `REQUIRED_COUNTRY` in `nicotine_plugin/cratedigger_bridge/__init__.py`.
+
+---
+
+*Everything below is technical detail. You don't need it to install or use CrateDigger.*
+
+## What the installer does
+
+[`install.sh`](install.sh) runs these steps, skipping anything already installed:
+
+1. Installs [Homebrew](https://brew.sh) if missing, and adds it to `~/.zprofile`.
+2. `brew install python@3.13 ffmpeg clamav`, creates `freshclam.conf` from the sample and runs `freshclam`.
+3. Installs Nicotine+ with `brew install --cask nicotine-plus` (falls back to the `.dmg` from Nicotine+'s GitHub
+   releases) into `/Applications`, and clears its quarantine flag because the build isn't notarised by Apple.
+4. Downloads the newest CrateDigger release (or `main` if there is none) to a temporary folder and runs
+   `scripts/build_app.sh --install`, which builds a self-contained `/Applications/CrateDigger.app`.
+5. Copies the bridge plugin into `~/.local/share/nicotine/plugins/cratedigger_bridge`.
+
+It never touches `~/Library/Application Support/CrateDigger` or `~/Music/CrateDigger`.
+
+## Install by hand (for development)
 
 Requirements: Homebrew Python 3.11+, FFmpeg and ClamAV (`brew install python ffmpeg clamav`), Nicotine+ 3.3.x.
 After installing ClamAV, create its updater config once and download the virus signatures:
