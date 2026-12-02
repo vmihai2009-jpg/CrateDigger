@@ -200,7 +200,7 @@ def test_real_shazam_signature_from_clip(tmp_path, monkeypatch):
                           "sections": [{"metadata": [{"title": "Label", "text": "DMZ"}]}]}}
 
     monkeypatch.setattr(shazamio.Shazam, "send_recognize_request_v2", fake_send)
-    rec = sa.ShazamRecognizer(pause_s=0)
+    rec = sa.ShazamRecognizer(spacing_s=0)
     tr = rec.recognize(sa.cut_clip(audio, 10, 12))
     assert sent and (tr.artist, tr.title, tr.label) == ("Artist", "Song", "DMZ")
 
@@ -216,3 +216,54 @@ def test_listening_that_never_works_says_why(tmp_path):
     subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=600", str(audio)], check=True)
     with pytest.raises(RuntimeError, match="Listening is not working: Shazam did not answer"):
         sa.analyse_set(str(audio), step_s=60, recognizer=BrokenRecognizer())
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_parallel_listening_is_quick_survives_a_hung_request_and_reports_live(tmp_path, monkeypatch):
+    """A 30-minute set: 30 samples looked up 4 at a time; one request never answers and must not stall the run;
+    the screen gets the tracks found so far while it runs."""
+    import asyncio
+    import time as _time
+    shazamio = pytest.importorskip("shazamio")
+    audio = tmp_path / "long.m4a"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=300:duration=1800", "-c:a", "aac",
+                    "-b:a", "48k", str(audio)], check=True)
+    calls = []
+
+    async def fake_send(self, sig, proxy=None):
+        calls.append(1)
+        n = len(calls)
+        if n == 7:
+            await asyncio.sleep(3600)  # a request that hangs
+        await asyncio.sleep(0.3)  # network latency
+        return {"track": {"title": f"Song {min(n // 5, 5)}", "subtitle": "Artist"}}
+
+    monkeypatch.setattr(shazamio.Shazam, "send_recognize_request_v2", fake_send)
+    rec = sa.ShazamRecognizer(parallel=4, spacing_s=0, timeout_s=2)
+    live = []
+    t0 = _time.monotonic()
+    res = sa.analyse_set(str(audio), recognizer=rec, on_tracks=lambda tr: live.append(len(tr)))
+    took = _time.monotonic() - t0
+    assert len(calls) >= 30
+    assert took < 30, took  # one at a time with 0.3 s each plus the hung one would take far longer
+    assert live and live == sorted(live) and live[-1] == len(res.tracks)
+    assert 3 <= len(res.tracks) <= 12
+    assert res.tracks == sorted(res.tracks, key=lambda t: t.start_s)
+
+
+def test_stopping_keeps_what_was_found(tmp_path):
+    import threading
+    audio = tmp_path / "s.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=600", str(audio)], check=True)
+    stop = threading.Event()
+
+    class StopAfterThree(FakeRecognizer):
+        def recognize(self, wav):
+            tr = super().recognize(wav)
+            if self.calls == 3:
+                stop.set()
+            return tr
+
+    res = sa.analyse_set(str(audio), recognizer=StopAfterThree(), stop=stop)
+    assert [t.title for t in res.tracks] == ["Song A", "Song B"]
+    assert any("Stopped after 3" in n for n in res.notes)

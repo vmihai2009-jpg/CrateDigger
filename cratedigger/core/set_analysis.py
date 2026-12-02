@@ -167,7 +167,7 @@ def download_audio(url: str, folder: Path, progress: Progress | None = None,
             if total:
                 progress(int(done), int(total), f"Fetching the set's audio… {done * 100 // total}%")
 
-    opts = {"format": "bestaudio/best", "outtmpl": str(folder / "set.%(ext)s"), "progress_hooks": [hook]}
+    opts = {"format": "bestaudio/best", "concurrent_fragment_downloads": 4, "outtmpl": str(folder / "set.%(ext)s"), "progress_hooks": [hook]}
     with _ydl(opts) as y:
         info = y.extract_info(url, download=True)
         path = Path(y.prepare_filename(info))
@@ -188,11 +188,58 @@ def audio_duration(path: Path) -> float | None:
         return None
 
 
-def cut_clip(path: Path, start_s: float, length_s: float) -> bytes:
-    """A mono 16 kHz WAV clip of the set, as bytes.
+BYTES_PER_S = 16000 * 2  # 16 kHz, mono, 16-bit
 
-    Written to a temporary file rather than piped: a piped WAV has no length in its header, and Shazam's decoder
-    then rejects it ("unexpected end of file"), which made every clip come back unrecognised."""
+
+def decode_to_pcm(path: Path, out: Path, duration_s: float | None = None, progress: Progress | None = None,
+                  stop: threading.Event | None = None) -> Path:
+    """Decode the whole set once to raw 16 kHz mono samples.
+
+    Cutting every clip straight from the downloaded file made ffmpeg seek into it again and again; in streamed
+    YouTube audio a seek often means reading from the start, so each clip took longer than the last and long
+    sets seemed to stall half way. One decode, then clips are just slices of this file."""
+    cmd = [FFMPEG, "-v", "error", "-y", "-i", str(path), "-vn", "-ac", "1", "-ar", "16000", "-f", "s16le",
+           "-progress", "pipe:1", "-nostats", str(out)]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        for line in proc.stdout:  # "-progress" prints key=value lines while decoding
+            if stop is not None and stop.is_set():
+                proc.kill()
+                raise Cancelled()
+            if progress and duration_s and line.startswith("out_time_us="):
+                try:
+                    done = int(line.split("=", 1)[1]) / 1e6
+                except ValueError:
+                    continue
+                progress(int(done), int(duration_s), f"Preparing the audio… {min(99, int(done * 100 / duration_s))}%")
+        proc.wait(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    if proc.returncode != 0 or not out.exists() or out.stat().st_size < BYTES_PER_S:
+        err = proc.stderr.read() if proc.stderr else ""
+        raise RuntimeError(f"ffmpeg could not read the audio: {err[:300]}")
+    return out
+
+
+def pcm_clip(raw: Path, start_s: float, length_s: float) -> bytes:
+    """A complete WAV file (with a proper header, which Shazam's decoder needs) cut from the decoded set."""
+    import io
+    import wave
+    with open(raw, "rb") as fh:
+        fh.seek(int(start_s) * BYTES_PER_S)
+        frames = fh.read(int(length_s * BYTES_PER_S))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(frames)
+    return buf.getvalue()
+
+
+def cut_clip(path: Path, start_s: float, length_s: float) -> bytes:
+    """One WAV clip straight from an audio file (handy for single lookups; set analysis uses decode_to_pcm)."""
     with tempfile.TemporaryDirectory(prefix="cratedigger-clip-") as tmp:
         clip = Path(tmp) / "clip.wav"
         out = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", f"{start_s:.1f}", "-t", f"{length_s:.1f}", "-i",
@@ -223,39 +270,71 @@ class RecognitionError(RuntimeError):
 
 
 class ShazamRecognizer:
-    """Identifies one clip at a time. Paces requests and backs off when the service asks to slow down."""
+    """Identifies clips with Shazam. Several lookups run at once (that is what makes a long set quick), request
+    starts are spaced out, every lookup has a time limit so one silent request can't stall the analysis, and
+    "slow down" answers are retried with growing pauses."""
 
-    def __init__(self, pause_s: float = 1.2):
+    def __init__(self, parallel: int = 4, spacing_s: float = 0.35, timeout_s: float = 25):
         from shazamio import Shazam  # made available by deps.ensure() in analyse_set
         self._shazam = Shazam()
         self._loop = asyncio.new_event_loop()
-        self.pause_s = pause_s
-        self._last = 0.0
+        self.parallel, self.spacing_s, self.timeout_s = parallel, spacing_s, timeout_s
 
-    def _signature(self, wav: bytes):
-        async def sig():
-            return await self._shazam.core_recognizer.recognize_bytes(value=wav, options=None)
-        return self._loop.run_until_complete(sig())
-
-    def recognize(self, wav: bytes) -> SetTrack | None:
+    async def _one(self, wav: bytes, gate) -> SetTrack | None:
         try:  # made on this Mac; if this fails, retrying won't help
-            signature = self._signature(wav)
+            signature = await asyncio.wait_for(
+                self._shazam.core_recognizer.recognize_bytes(value=wav, options=None), self.timeout_s)
         except Exception as e:
-            raise RecognitionError(f"could not prepare the audio sample: {e}") from e
+            raise RecognitionError(f"could not prepare the audio sample: {e or type(e).__name__}") from e
         err: Exception | None = None
         for attempt in range(3):
-            wait = self.pause_s - (time.monotonic() - self._last)
-            if wait > 0:
-                time.sleep(wait)
-            self._last = time.monotonic()
+            await gate()
             try:
-                res = self._loop.run_until_complete(self._shazam.send_recognize_request_v2(sig=signature))
+                res = await asyncio.wait_for(self._shazam.send_recognize_request_v2(sig=signature), self.timeout_s)
                 return _from_shazam(res)
-            except Exception as e:  # network hiccup or "too many requests": wait and retry
+            except Exception as e:  # timeout, network hiccup or "too many requests": wait and retry
                 err = e
-                log.info("Shazam lookup failed (attempt %d): %s", attempt + 1, e)
-                time.sleep(4 * (attempt + 1))
-        raise RecognitionError(f"Shazam did not answer: {err}")
+                log.info("Shazam lookup failed (attempt %d): %r", attempt + 1, e)
+                await asyncio.sleep(3 * (attempt + 1))
+        raise RecognitionError(f"Shazam did not answer: {err!r}")
+
+    def recognize_many(self, clips, on_result, stop: threading.Event | None = None) -> None:
+        """clips: iterable of (start_s, wav bytes) or (start_s, callable returning wav bytes).
+        on_result(start_s, track or None, error or None) is called as each lookup finishes."""
+
+        async def run():
+            sem = asyncio.Semaphore(self.parallel)
+            lock = asyncio.Lock()
+            last = [0.0]
+
+            async def gate():
+                async with lock:
+                    wait = self.spacing_s - (time.monotonic() - last[0])
+                    if wait > 0:
+                        await asyncio.sleep(wait)
+                    last[0] = time.monotonic()
+
+            async def job(t, wav):
+                async with sem:
+                    if stop is not None and stop.is_set():
+                        return
+                    try:
+                        data = wav() if callable(wav) else wav
+                        on_result(t, await self._one(data, gate), None)
+                    except Exception as e:
+                        on_result(t, None, e)
+
+            await asyncio.gather(*(job(t, w) for t, w in clips))
+
+        self._loop.run_until_complete(run())
+
+    def recognize(self, wav: bytes) -> SetTrack | None:
+        out: list = []
+        self.recognize_many([(0, wav)], lambda t, tr, err: out.append((tr, err)))
+        tr, err = out[0]
+        if err:
+            raise err
+        return tr
 
     def close(self):
         try:
@@ -307,8 +386,9 @@ def combine(listened: list[SetTrack], tracklist: list[SetTrack]) -> list[SetTrac
 # =========================================================================== the whole job
 def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, step_s: int = 60,
                 clip_s: int = 12, progress: Progress | None = None, stop: threading.Event | None = None,
-                recognizer=None) -> SetResult:
-    """`source` is a web link or a path to an audio file on this Mac."""
+                recognizer=None, on_tracks: Callable[[list[SetTrack]], None] | None = None) -> SetResult:
+    """`source` is a web link or a path to an audio file on this Mac. `on_tracks` receives the tracklist found so
+    far each time a new track is recognised, so the screen can fill in while the set is analysed."""
     p = progress or (lambda i, n, msg="": None)
     is_file = Path(source).expanduser().exists()
     res = SetResult(name=Path(source).stem if is_file else source, source=source, duration_s=None)
@@ -351,6 +431,8 @@ def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, ste
             info = with_fresh_yt_dlp(fetch_link_info, source)
             res.name, res.duration_s = info["title"], info.get("duration")
             tracklist = best_tracklist(info["texts"])
+            if tracklist and on_tracks:
+                on_tracks(list(tracklist))
             res.notes.append(f"Tracklist text: {len(tracklist)} tracks found" if tracklist
                              else "No tracklist in the description or comments")
         except Cancelled:
@@ -374,35 +456,64 @@ def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, ste
                     res.name = audio.stem
             check()
             dur = audio_duration(audio) or res.duration_s
-            if not dur:
-                raise RuntimeError("Could not tell how long the set is")
+            raw = decode_to_pcm(audio, tmp / "set.pcm", dur, p, stop)
+            dur = raw.stat().st_size / BYTES_PER_S
             res.duration_s = dur
+            check()
             rec = recognizer or ShazamRecognizer()
             starts = list(range(int(min(30, dur / 2)), int(max(dur - clip_s, 1)), step_s))
-            hits: list[tuple[float, SetTrack | None]] = []
-            found = failures = errors = 0
-            last_error = ""
-            for i, t in enumerate(starts):
-                check()
-                p(i, len(starts), f"Listening at {int(t) // 3600}:{int(t) % 3600 // 60:02d}:{int(t) % 60:02d} "
-                                  f"({found} tracks so far)")
-                try:
-                    tr = rec.recognize(cut_clip(audio, t, clip_s))
-                    failures = 0
-                except RuntimeError as e:
-                    log.warning("clip at %ss failed: %s", t, e)
-                    tr = None
-                    failures += 1
-                    errors += 1
-                    last_error = str(e)
-                    if failures >= 5 and errors == i + 1:  # nothing has worked yet: say why instead of "0 tracks"
-                        raise RuntimeError(f"Listening is not working: {last_error}")
-                hits.append((float(t), tr))
-                found = len({h.key for _, h in hits if h is not None})
-            listened = merge_hits(hits)
+            hits: dict[float, SetTrack | None] = {}
+            state = {"done": 0, "errors": 0, "last_error": ""}
+            lock = threading.Lock()
+            abort = threading.Event()
+
+            class _Halt:  # the user's Stop button, or "nothing works" above
+                @staticmethod
+                def is_set():
+                    return abort.is_set() or (stop is not None and stop.is_set())
+
+            def current() -> list[SetTrack]:
+                return merge_hits([(t, SetTrack(**asdict(h)) if h else None) for t, h in sorted(hits.items())])
+
+            def on_result(t, tr, err):
+                with lock:
+                    state["done"] += 1
+                    hits[float(t)] = tr
+                    if err is not None:
+                        log.warning("sample at %ss failed: %s", t, err)
+                        state["errors"] += 1
+                        state["last_error"] = str(err)
+                        if state["errors"] >= 5 and state["errors"] == state["done"]:
+                            # nothing has worked yet: stop and say why instead of reporting "0 tracks"
+                            state["fatal"] = True
+                            abort.set()
+                    found = current()
+                p(state["done"], len(starts), f"Listening… {state['done']} of {len(starts)} samples checked "
+                                              f"({len(found)} tracks so far)")
+                if on_tracks and tr is not None:
+                    on_tracks(combine(found, tracklist))
+
+            p(0, len(starts), f"Listening… 0 of {len(starts)} samples checked")
+            clips = [(t, (lambda t=t: pcm_clip(raw, t, clip_s))) for t in starts]
+            if hasattr(rec, "recognize_many"):
+                rec.recognize_many(clips, on_result, _Halt)
+            else:  # simple recognisers (tests): one at a time
+                for t, make in clips:
+                    if _Halt.is_set():
+                        break
+                    try:
+                        on_result(t, rec.recognize(make()), None)
+                    except Exception as e:
+                        on_result(t, None, e)
+            if state.get("fatal"):
+                raise RuntimeError(f"Listening is not working: {state['last_error']}")
+            listened = current()
             p(len(starts), len(starts), "Done")
-            res.notes.append(f"Listening: {len(listened)} tracks recognised from {len(starts)} samples"
-                             + (f" ({errors} samples could not be checked: {last_error})" if errors else ""))
+            if stop is not None and stop.is_set():  # stopped by the user: keep what was found so far
+                res.notes.append(f"Stopped after {state['done']} of {len(starts)} samples")
+            res.notes.append(f"Listening: {len(listened)} tracks recognised from {state['done']} samples"
+                             + (f" ({state['errors']} samples could not be checked: {state['last_error']})"
+                                if state["errors"] else ""))
         finally:
             if rec is not None and recognizer is None:
                 rec.close()
