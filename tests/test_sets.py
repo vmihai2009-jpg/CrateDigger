@@ -182,3 +182,37 @@ def test_link_reader_is_updated_once_when_it_fails(monkeypatch):
     monkeypatch.setattr(sa, "fetch_link_info", flaky)
     res = sa.analyse_set("https://example.com/set", listen=False)
     assert len(tries) == 2 and updates == [1] and len(res.tracks) == 3
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_real_shazam_signature_from_clip(tmp_path, monkeypatch):
+    """Regression: clips piped from ffmpeg had no length in the WAV header, Shazam's decoder rejected every one,
+    and the set showed '0 tracks'. The network call is replaced; the signature is made for real."""
+    shazamio = pytest.importorskip("shazamio")
+    audio = tmp_path / "set.m4a"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=40", "-c:a", "aac",
+                    str(audio)], check=True)
+    sent = []
+
+    async def fake_send(self, sig, proxy=None):
+        sent.append(sig.signature.samples)
+        return {"track": {"title": "Song", "subtitle": "Artist", "isrc": "X1", "url": "https://shazam/x",
+                          "sections": [{"metadata": [{"title": "Label", "text": "DMZ"}]}]}}
+
+    monkeypatch.setattr(shazamio.Shazam, "send_recognize_request_v2", fake_send)
+    rec = sa.ShazamRecognizer(pause_s=0)
+    tr = rec.recognize(sa.cut_clip(audio, 10, 12))
+    assert sent and (tr.artist, tr.title, tr.label) == ("Artist", "Song", "DMZ")
+
+
+class BrokenRecognizer:
+    def recognize(self, wav):
+        raise sa.RecognitionError("Shazam did not answer: 429 Too Many Requests")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_listening_that_never_works_says_why(tmp_path):
+    audio = tmp_path / "s.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=duration=600", str(audio)], check=True)
+    with pytest.raises(RuntimeError, match="Listening is not working: Shazam did not answer"):
+        sa.analyse_set(str(audio), step_s=60, recognizer=BrokenRecognizer())

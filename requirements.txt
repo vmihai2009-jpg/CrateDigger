@@ -3,4 +3,4 @@ mutagen>=1.47
 rapidfuzz>=3.0
 numpy>=1.26
 yt-dlp>=2025.1
-shazamio>=0.8
+shazamio>=0.9
