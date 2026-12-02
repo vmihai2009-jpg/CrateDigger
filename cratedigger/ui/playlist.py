@@ -360,6 +360,9 @@ class PlaylistPage(QWidget):
         if not rows:
             return
         m = QMenu(self)
+        n = len(rows)
+        many = f" {n} tracks" if n > 1 else ""
+        m.addAction(f"Download{many}…", self.bulk_download)
         m.addAction("Show results", lambda: self.open_track.emit(rows[0]["id"]))
         m.addAction("Search now", self.search_selected)
         m.addAction("Search with custom query…", lambda: self.custom_search(rows[0]))
@@ -368,7 +371,41 @@ class PlaylistPage(QWidget):
         fm = m.addMenu("Set library folder")
         for f in [r[0] for r in self.svc.settings.genre_rules] + ["Unsorted"]:
             fm.addAction(f, lambda f=f: self.set_folder(rows, f))
+        m.addSeparator()
+        label = "Remove from this playlist" if self.playlist_box.currentData() is not None else "Delete from CrateDigger"
+        m.addAction(f"{label}{' (' + str(n) + ')' if n > 1 else ''}…", self.remove_selected)
         m.exec(self.view.viewport().mapToGlobal(pos))
+
+    def remove_selected(self):
+        rows = selected_rows(self.view, self.proxy)
+        if not rows:
+            return
+        pid = self.playlist_box.currentData()
+        n = len(rows)
+        what = f"{n} track{'s' if n != 1 else ''}"
+        if pid is not None:
+            text = (f"Remove {what} from the playlist ‘{self.playlist_box.currentText().rsplit(' (', 1)[0]}’?\n\n"
+                    "Their searches stop, and tracks that are in no other playlist are deleted from CrateDigger "
+                    "with their search results. Files already downloaded or in your library are not touched.")
+        else:
+            text = (f"Delete {what} from CrateDigger?\n\nThey are taken off every playlist and their searches and "
+                    "results are deleted. Files already downloaded or in your library are not touched.")
+        if QMessageBox.question(self, "Remove tracks", text) != QMessageBox.Yes:
+            return
+        res = self.svc.remove_tracks([r["id"] for r in rows], pid)
+        self.view.clearSelection()
+        self.reload_playlists()
+        self.refresh()
+        self.changed.emit()
+        if res["kept_downloading"]:
+            QMessageBox.information(self, "Some tracks kept", f"{res['kept_downloading']} track(s) are downloading "
+                                    "right now and were left in the list. Remove them once the download ends.")
+
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.view.hasFocus():
+            self.remove_selected()
+            return
+        super().keyPressEvent(e)
 
     @needs_fresh_av
     def custom_search(self, row):

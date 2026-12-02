@@ -12,11 +12,12 @@ from .library_view import LibraryPage
 from .misc_pages import ActivityPage, SettingsPage
 from .playlist import PlaylistPage
 from .results import ResultsPage
+from .set_page import SetPage
 from .updates import UpdateController
 
 log = logging.getLogger(__name__)
-PAGES = ["dashboard", "playlist", "results", "library", "activity", "settings"]
-LABELS = ["Dashboard", "Playlist", "Search results", "Library", "Activity", "Settings"]
+PAGES = ["dashboard", "playlist", "set", "results", "library", "activity", "settings"]
+LABELS = ["Dashboard", "Playlist", "Analyse a set", "Search results", "Library", "Activity", "Settings"]
 
 
 class MainWindow(QMainWindow):
@@ -55,18 +56,20 @@ class MainWindow(QMainWindow):
 
         self.dashboard = Dashboard(svc)
         self.playlist = PlaylistPage(svc)
+        self.set_page = SetPage(svc)
         self.results = ResultsPage(svc)
         self.library = LibraryPage(svc)
         self.activity = ActivityPage()
         self.settings_page = SettingsPage(svc, self.refresh_all)
-        self.pages = {"dashboard": self.dashboard, "playlist": self.playlist, "results": self.results,
+        self.pages = {"dashboard": self.dashboard, "playlist": self.playlist, "set": self.set_page, "results": self.results,
                       "library": self.library, "activity": self.activity, "settings": self.settings_page}
         for name in PAGES:
             self.stack.addWidget(self.pages[name])
         self.nav.currentRowChanged.connect(self._on_nav)
         self.dashboard.navigate.connect(self.goto)
         self.playlist.open_track.connect(self.open_track)
-        for p in (self.playlist, self.results, self.library):
+        self.set_page.playlist_created.connect(self.show_playlist)
+        for p in (self.playlist, self.set_page, self.results, self.library):
             p.changed.connect(self._mark_dirty)
 
         # status bar
@@ -105,6 +108,11 @@ class MainWindow(QMainWindow):
     def open_track(self, track_id: int):
         self.goto("results")
         self.results.show_track(track_id)
+
+    def show_playlist(self, playlist_id: int):
+        self.playlist.reload_playlists()
+        self.playlist.playlist_box.setCurrentIndex(max(0, self.playlist.playlist_box.findData(playlist_id)))
+        self.goto("playlist")
 
     def _on_nav(self, row):
         self.stack.setCurrentIndex(row)

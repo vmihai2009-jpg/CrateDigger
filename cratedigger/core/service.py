@@ -145,6 +145,43 @@ class Service:
             self._finalize_track(r["track_id"], allow_fallback=False)
         return len(rows)
 
+    # ================================================================ removing tracks
+    def _cancel_track_searches(self, track_ids: list[int]) -> None:
+        for tid in track_ids:
+            for r in self.db.q("SELECT * FROM searches WHERE track_id=? AND status IN ('queued','sent','running')",
+                               (tid,)):
+                self.bridge.cancel(r["request_id"])
+                self.db.exec("UPDATE searches SET status='cancelled', finished_at=? WHERE id=?", (now(), r["id"]))
+
+    def remove_tracks(self, track_ids: list[int], playlist_id: int | None = None) -> dict:
+        """Take tracks off a playlist (or, with no playlist, out of CrateDigger). A track that ends up in no
+        playlist is deleted with its searches and results. Tracks that are downloading are left alone, and files
+        already in the library or on disk are never touched. Returns {"removed", "deleted", "kept_downloading"}."""
+        busy = {r[0] for r in self.db.q(
+            f"SELECT id FROM tracks WHERE status='downloading' AND id IN ({','.join('?' * len(track_ids))})",
+            track_ids)} if track_ids else set()
+        ids = [t for t in track_ids if t not in busy]
+        removed = deleted = 0
+        if ids:
+            self._cancel_track_searches(ids)
+            marks = ",".join("?" * len(ids))
+            with self.db.tx() as c:
+                if playlist_id is not None:
+                    removed = c.execute(f"DELETE FROM playlist_tracks WHERE playlist_id=? AND track_id IN ({marks})",
+                                        [playlist_id, *ids]).rowcount
+                orphans = [r[0] for r in c.execute(
+                    f"SELECT id FROM tracks WHERE id IN ({marks}) AND NOT EXISTS "
+                    "(SELECT 1 FROM playlist_tracks pt WHERE pt.track_id=tracks.id)", ids)] \
+                    if playlist_id is not None else ids
+                if orphans:
+                    om = ",".join("?" * len(orphans))
+                    if playlist_id is None:
+                        removed = c.execute(f"DELETE FROM playlist_tracks WHERE track_id IN ({om})", orphans).rowcount
+                    deleted = c.execute(f"DELETE FROM tracks WHERE id IN ({om})", orphans).rowcount
+        log.info("Removed %d tracks from playlist %s; %d deleted; %d skipped (downloading)",
+                 removed, playlist_id, deleted, len(busy))
+        return {"removed": removed, "deleted": deleted, "kept_downloading": len(busy)}
+
     def process_bridge_events(self) -> set[int]:
         """Apply new plugin events to the DB. Returns ids of tracks that changed."""
         changed: set[int] = set()
