@@ -132,3 +132,53 @@ def test_remove_tracks_from_playlist(tmp_path):
     res = svc.remove_tracks([ids["One"]])  # "All tracks" view: delete everywhere
     assert res == {"removed": 1, "deleted": 1, "kept_downloading": 0}
     assert svc.db.scalar("SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?", (p2,)) == 0
+
+
+def test_missing_packages_are_installed_automatically(tmp_path, monkeypatch):
+    from cratedigger.core import deps
+    monkeypatch.setattr(deps, "PYLIB", tmp_path / "pylib")
+    calls = []
+
+    def fake_install(reqs, upgrade=False):  # "installs" a tiny module into pylib, like pip --target would
+        calls.append(reqs)
+        (tmp_path / "pylib").mkdir(exist_ok=True)
+        (tmp_path / "pylib" / "cd_fake_pkg.py").write_text("OK = True\n")
+        deps.add_to_path()
+
+    monkeypatch.setattr(deps, "install", fake_install)
+    msgs = []
+    deps.ensure({"cd_fake_pkg": "cd-fake-pkg", "json": "json"}, progress=msgs.append)
+    assert calls == [["cd-fake-pkg"]]  # only the missing one
+    assert msgs and "one time" in msgs[0]
+    import cd_fake_pkg
+    assert cd_fake_pkg.OK
+    deps.ensure({"cd_fake_pkg": "cd-fake-pkg"})
+    assert len(calls) == 1  # already there: nothing to do
+
+
+def test_link_analysis_sets_up_packages_first(monkeypatch):
+    from cratedigger.core import deps
+    asked = []
+    monkeypatch.setattr(deps, "ensure", lambda need, progress=None: asked.append(dict(need)))
+    monkeypatch.setattr(sa, "fetch_link_info", lambda url: {"title": "Set", "duration": 60, "texts": [DESCRIPTION]})
+    res = sa.analyse_set("https://example.com/set", listen=False)
+    assert asked == [{"yt_dlp": "yt-dlp"}]
+    assert len(res.tracks) == 3 and res.name == "Set"
+
+
+def test_link_reader_is_updated_once_when_it_fails(monkeypatch):
+    from cratedigger.core import deps
+    monkeypatch.setattr(deps, "ensure", lambda need, progress=None: None)
+    updates = []
+    monkeypatch.setattr(deps, "update_yt_dlp", lambda: updates.append(1) or True)
+    tries = []
+
+    def flaky(url):
+        tries.append(url)
+        if len(tries) == 1:
+            raise RuntimeError("Sign in to confirm you're not a bot")
+        return {"title": "Set", "duration": 60, "texts": [DESCRIPTION]}
+
+    monkeypatch.setattr(sa, "fetch_link_info", flaky)
+    res = sa.analyse_set("https://example.com/set", listen=False)
+    assert len(tries) == 2 and updates == [1] and len(res.tracks) == 3

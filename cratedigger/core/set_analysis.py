@@ -29,6 +29,7 @@ from typing import Callable
 
 from rapidfuzz import fuzz
 
+from . import deps
 from .audio_analysis import FFMPEG, FFPROBE
 from .genres import genre_folder_for
 from .text import build_queries, norm
@@ -130,10 +131,7 @@ def best_tracklist(texts: list[str], min_tracks: int = 3) -> list[SetTrack]:
 
 # =========================================================================== links (yt-dlp)
 def _ydl(opts: dict):
-    try:
-        import yt_dlp
-    except ImportError as e:  # pragma: no cover - dependency is in requirements.txt
-        raise RuntimeError("yt-dlp is not installed; reinstall CrateDigger to get set analysis") from e
+    import yt_dlp  # made available by deps.ensure() in analyse_set
     base = {"quiet": True, "no_warnings": True, "noplaylist": True, "noprogress": True}
     base.update(opts)
     return yt_dlp.YoutubeDL(base)
@@ -218,10 +216,7 @@ class ShazamRecognizer:
     """Identifies one clip at a time. Paces requests and backs off when the service asks to slow down."""
 
     def __init__(self, pause_s: float = 1.2):
-        try:
-            from shazamio import Shazam
-        except ImportError as e:
-            raise RuntimeError("The listening part needs the 'shazamio' package; reinstall CrateDigger") from e
+        from shazamio import Shazam  # made available by deps.ensure() in analyse_set
         self._shazam = Shazam()
         self._loop = asyncio.new_event_loop()
         self.pause_s = pause_s
@@ -302,10 +297,37 @@ def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, ste
         if stop is not None and stop.is_set():
             raise Cancelled()
 
+    need = {}
+    if not is_file:
+        need["yt_dlp"] = "yt-dlp"
+    if listen and recognizer is None:
+        need["shazamio"] = "shazamio"
+    if need:
+        deps.ensure(need, progress=lambda msg: p(0, 0, msg))
+    check()
+    updated = False
+
+    def with_fresh_yt_dlp(fn, *a, **kw):
+        """Run a yt-dlp step; if it fails, get the newest yt-dlp once (sites change often) and try again."""
+        nonlocal updated
+        try:
+            return fn(*a, **kw)
+        except Cancelled:
+            raise
+        except Exception as e:
+            if updated:
+                raise
+            updated = True
+            log.info("yt-dlp failed (%s); updating it and retrying", e)
+            p(0, 0, "Updating the link reader and trying again…")
+            if not deps.update_yt_dlp():
+                raise
+            return fn(*a, **kw)
+
     if not is_file and read_text:
         p(0, 0, "Reading the description and comments…")
         try:
-            info = fetch_link_info(source)
+            info = with_fresh_yt_dlp(fetch_link_info, source)
             res.name, res.duration_s = info["title"], info.get("duration")
             tracklist = best_tracklist(info["texts"])
             res.notes.append(f"Tracklist text: {len(tracklist)} tracks found" if tracklist
@@ -326,7 +348,7 @@ def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, ste
                 audio = Path(source).expanduser()
             else:
                 p(0, 0, "Fetching the set's audio…")
-                audio = download_audio(source, tmp, p, stop)
+                audio = with_fresh_yt_dlp(download_audio, source, tmp, p, stop)
                 if res.name == source:
                     res.name = audio.stem
             check()
