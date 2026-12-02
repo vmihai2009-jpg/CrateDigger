@@ -1,0 +1,134 @@
+"""Set analysis (tracklist parsing, merging listened clips) and removing tracks from playlists."""
+import shutil
+import subprocess
+
+import pytest
+
+from cratedigger.core import set_analysis as sa
+from cratedigger.core.bridge import NicotineBridge
+from cratedigger.core.config import Settings
+from cratedigger.core.db import Database
+from cratedigger.core.service import Service
+
+DESCRIPTION = """Recorded live at the warehouse. Thanks for listening!
+Follow me on https://instagram.com/someone
+
+Tracklist:
+00:00 Mala - Anti War Dub [DMZ]
+04:31 Dom Carlo – Tensor (LDN Mix)
+1:02:10 ID - ID
+1:05:00 Skream - Midnight Request Line
+This sentence - has a dash but no timestamp
+"""
+
+
+def test_parse_tracklist_reads_timed_lines():
+    tl = sa.parse_tracklist(DESCRIPTION)
+    assert [(t.artist, t.title) for t in tl] == [("Mala", "Anti War Dub"), ("Dom Carlo", "Tensor (LDN Mix)"),
+                                                 ("Skream", "Midnight Request Line")]
+    assert tl[0].label == "DMZ"
+    assert [t.start_s for t in tl] == [0, 271, 3900]
+
+
+def test_parse_tracklist_numbered_lines_and_best_of_texts():
+    numbered = "1. Burial - Archangel\n2) Kode9 - 9 Samurai\n3. Pinch - Qawwali"
+    assert len(sa.parse_tracklist(numbered)) == 3
+    assert sa.parse_tracklist(numbered)[0].start_s is None
+    assert len(sa.best_tracklist(["nothing here", numbered, "01:00 A - B"])) == 3
+    assert sa.best_tracklist(["01:00 A - B"]) == []  # one line is not a tracklist
+
+
+def _t(a, t, **kw):
+    return sa.SetTrack(artist=a, title=t, source="listening", **kw)
+
+
+def test_merge_hits_groups_neighbouring_clips():
+    hits = [(30, _t("Mala", "Anti War Dub")), (90, _t("Mala", "Anti War Dub")), (150, None),
+            (210, _t("Skream", "Midnight Request Line")), (270, _t("Skream", "Midnight Request Line")),
+            (3000, _t("Mala", "Anti War Dub"))]  # played again much later
+    out = sa.merge_hits(hits)
+    assert [(t.title, t.start_s, t.hits) for t in out] == [("Anti War Dub", 30, 2), ("Midnight Request Line", 210, 2),
+                                                           ("Anti War Dub", 3000, 1)]
+
+
+def test_combine_marks_tracks_found_both_ways():
+    listened = [_t("Mala", "Anti War Dub", start_s=30), _t("Benga", "Night", start_s=600)]
+    tracklist = sa.parse_tracklist(DESCRIPTION)
+    out = sa.combine(listened, tracklist)
+    by = {t.title: t for t in out}
+    assert by["Anti War Dub"].source == "both" and by["Anti War Dub"].label == "DMZ"
+    assert by["Night"].source == "listening"
+    assert by["Tensor (LDN Mix)"].source == "tracklist"
+    assert len(out) == 4
+    assert [t.start_s for t in out] == sorted(t.start_s for t in out)
+
+
+class FakeRecognizer:
+    """Pretends the set has track A for its first 2 minutes and track B after."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def recognize(self, wav: bytes):
+        assert wav[:4] == b"RIFF"
+        self.calls += 1
+        return _t("Artist A", "Song A") if self.calls <= 2 else _t("Artist B", "Song B", isrc="GBXXX0000001")
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="needs ffmpeg")
+def test_analyse_local_file_end_to_end(tmp_path):
+    audio = tmp_path / "myset.wav"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=300", str(audio)],
+                   check=True)
+    rec = FakeRecognizer()
+    steps = []
+    res = sa.analyse_set(str(audio), step_s=60, recognizer=rec, progress=lambda i, n, m="": steps.append((i, n)))
+    assert rec.calls == 5  # 30, 90, 150, 210, 270 s
+    assert [(t.title, t.start_s, t.hits) for t in res.tracks] == [("Song A", 30, 2), ("Song B", 150, 3)]
+    assert res.name == "myset" and round(res.duration_s) == 300
+    assert steps[-1] == (5, 5)
+
+    db = Database(tmp_path / "db.sqlite3")
+    pid, added, reused = sa.add_to_playlist(db, Settings(), "My set", res.tracks)
+    assert (added, reused) == (2, 0)
+    assert [r["title"] for r in db.q("SELECT t.title FROM playlist_tracks pt JOIN tracks t ON t.id=pt.track_id "
+                                     "WHERE pt.playlist_id=? ORDER BY position", (pid,))] == ["Song A", "Song B"]
+    _, added, reused = sa.add_to_playlist(db, Settings(), "Again", res.tracks)
+    assert (added, reused) == (0, 2)  # known tracks are reused, not duplicated
+
+
+def test_analyse_stops_when_asked(tmp_path):
+    import threading
+    stop = threading.Event()
+    stop.set()
+    audio = tmp_path / "x.wav"
+    audio.write_bytes(b"")
+    with pytest.raises(sa.Cancelled):
+        sa.analyse_set(str(audio), stop=stop, recognizer=FakeRecognizer())
+
+
+def _svc(tmp_path):
+    return Service(Database(tmp_path / "r.sqlite3"), Settings(),
+                   NicotineBridge(tmp_path / "bridge", tmp_path / "plugins"))
+
+
+def test_remove_tracks_from_playlist(tmp_path):
+    svc = _svc(tmp_path)
+    tracks = [_t("A", "One"), _t("B", "Two"), _t("C", "Three")]
+    p1, *_ = sa.add_to_playlist(svc.db, svc.settings, "P1", tracks)
+    p2, *_ = sa.add_to_playlist(svc.db, svc.settings, "P2", tracks[:1])  # "One" is in both playlists
+    ids = {r["title"]: r["id"] for r in svc.db.q("SELECT id, title FROM tracks")}
+    svc.db.exec("UPDATE tracks SET status='downloading' WHERE id=?", (ids["Three"],))
+    svc.queue_search([ids["Two"]])
+    assert svc.db.scalar("SELECT status FROM searches WHERE track_id=?", (ids["Two"],)) == "sent"
+
+    res = svc.remove_tracks([ids["One"], ids["Two"], ids["Three"]], p1)
+    assert res == {"removed": 2, "deleted": 1, "kept_downloading": 1}
+    left = {r[0] for r in svc.db.q("SELECT t.title FROM tracks t")}
+    assert left == {"One", "Three"}  # "One" still in P2, "Three" is downloading
+    assert {r[0] for r in svc.db.q("SELECT track_id FROM playlist_tracks WHERE playlist_id=?", (p1,))} == {ids["Three"]}
+    assert svc.db.scalar("SELECT COUNT(*) FROM searches WHERE track_id=?", (ids["Two"],)) == 0  # deleted with track
+
+    res = svc.remove_tracks([ids["One"]])  # "All tracks" view: delete everywhere
+    assert res == {"removed": 1, "deleted": 1, "kept_downloading": 0}
+    assert svc.db.scalar("SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?", (p2,)) == 0
