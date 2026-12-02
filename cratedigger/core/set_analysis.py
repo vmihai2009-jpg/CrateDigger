@@ -189,12 +189,18 @@ def audio_duration(path: Path) -> float | None:
 
 
 def cut_clip(path: Path, start_s: float, length_s: float) -> bytes:
-    """A mono 16 kHz WAV clip of the set, kept in memory."""
-    out = subprocess.run([FFMPEG, "-v", "error", "-ss", f"{start_s:.1f}", "-t", f"{length_s:.1f}", "-i", str(path),
-                          "-ac", "1", "-ar", "16000", "-f", "wav", "pipe:1"], capture_output=True, timeout=120)
-    if out.returncode != 0:
-        raise RuntimeError(f"ffmpeg could not read the audio: {out.stderr.decode(errors='replace')[:300]}")
-    return out.stdout
+    """A mono 16 kHz WAV clip of the set, as bytes.
+
+    Written to a temporary file rather than piped: a piped WAV has no length in its header, and Shazam's decoder
+    then rejects it ("unexpected end of file"), which made every clip come back unrecognised."""
+    with tempfile.TemporaryDirectory(prefix="cratedigger-clip-") as tmp:
+        clip = Path(tmp) / "clip.wav"
+        out = subprocess.run([FFMPEG, "-v", "error", "-y", "-ss", f"{start_s:.1f}", "-t", f"{length_s:.1f}", "-i",
+                              str(path), "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(clip)],
+                             capture_output=True, timeout=120)
+        if out.returncode != 0 or not clip.exists():
+            raise RuntimeError(f"ffmpeg could not read the audio: {out.stderr.decode(errors='replace')[:300]}")
+        return clip.read_bytes()
 
 
 # =========================================================================== listening (Shazam)
@@ -212,6 +218,10 @@ def _from_shazam(res: dict) -> SetTrack | None:
                     source="listening", hits=1)
 
 
+class RecognitionError(RuntimeError):
+    """A clip could not be looked up at all (as opposed to "looked up, no match")."""
+
+
 class ShazamRecognizer:
     """Identifies one clip at a time. Paces requests and backs off when the service asks to slow down."""
 
@@ -222,19 +232,30 @@ class ShazamRecognizer:
         self.pause_s = pause_s
         self._last = 0.0
 
+    def _signature(self, wav: bytes):
+        async def sig():
+            return await self._shazam.core_recognizer.recognize_bytes(value=wav, options=None)
+        return self._loop.run_until_complete(sig())
+
     def recognize(self, wav: bytes) -> SetTrack | None:
-        for attempt in range(4):
+        try:  # made on this Mac; if this fails, retrying won't help
+            signature = self._signature(wav)
+        except Exception as e:
+            raise RecognitionError(f"could not prepare the audio sample: {e}") from e
+        err: Exception | None = None
+        for attempt in range(3):
             wait = self.pause_s - (time.monotonic() - self._last)
             if wait > 0:
                 time.sleep(wait)
             self._last = time.monotonic()
             try:
-                res = self._loop.run_until_complete(self._shazam.recognize(wav))
+                res = self._loop.run_until_complete(self._shazam.send_recognize_request_v2(sig=signature))
                 return _from_shazam(res)
             except Exception as e:  # network hiccup or "too many requests": wait and retry
+                err = e
                 log.info("Shazam lookup failed (attempt %d): %s", attempt + 1, e)
-                time.sleep(5 * (attempt + 1))
-        return None
+                time.sleep(4 * (attempt + 1))
+        raise RecognitionError(f"Shazam did not answer: {err}")
 
     def close(self):
         try:
@@ -359,21 +380,29 @@ def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, ste
             rec = recognizer or ShazamRecognizer()
             starts = list(range(int(min(30, dur / 2)), int(max(dur - clip_s, 1)), step_s))
             hits: list[tuple[float, SetTrack | None]] = []
-            found = 0
+            found = failures = errors = 0
+            last_error = ""
             for i, t in enumerate(starts):
                 check()
                 p(i, len(starts), f"Listening at {int(t) // 3600}:{int(t) % 3600 // 60:02d}:{int(t) % 60:02d} "
                                   f"({found} tracks so far)")
                 try:
                     tr = rec.recognize(cut_clip(audio, t, clip_s))
+                    failures = 0
                 except RuntimeError as e:
                     log.warning("clip at %ss failed: %s", t, e)
                     tr = None
+                    failures += 1
+                    errors += 1
+                    last_error = str(e)
+                    if failures >= 5 and errors == i + 1:  # nothing has worked yet: say why instead of "0 tracks"
+                        raise RuntimeError(f"Listening is not working: {last_error}")
                 hits.append((float(t), tr))
                 found = len({h.key for _, h in hits if h is not None})
             listened = merge_hits(hits)
             p(len(starts), len(starts), "Done")
-            res.notes.append(f"Listening: {len(listened)} tracks recognised from {len(starts)} clips")
+            res.notes.append(f"Listening: {len(listened)} tracks recognised from {len(starts)} samples"
+                             + (f" ({errors} samples could not be checked: {last_error})" if errors else ""))
         finally:
             if rec is not None and recognizer is None:
                 rec.close()
