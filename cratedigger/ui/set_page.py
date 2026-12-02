@@ -40,12 +40,15 @@ SET_COLS = [
 class SetPage(QWidget):
     changed = Signal()
     playlist_created = Signal(int)
+    partial = Signal(object)  # tracks found so far, sent from the analysis thread
 
     def __init__(self, svc, parent=None):
         super().__init__(parent)
         self.svc = svc
         self._stop: threading.Event | None = None
         self._result: sa.SetResult | None = None
+        self._removed: set[tuple] = set()  # rows the user removed, kept out of later live updates
+        self.partial.connect(self._show_partial)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 12)
         lay.setSpacing(8)
@@ -139,15 +142,16 @@ class SetPage(QWidget):
         self._stop = threading.Event()
         self._busy(True)
         self.model.set_rows([])
+        self._removed = set()
         self.status.setText("Starting…")
         run_bg(sa.analyse_set, src, listen=self.listen.isChecked(),
                read_text=self.read_text.isChecked() and not is_file, step_s=self.step.currentData(),
-               stop=self._stop, on_done=self._done, on_fail=self._failed, on_progress=self._progress)
+               stop=self._stop, on_tracks=self.partial.emit, on_done=self._done, on_fail=self._failed, on_progress=self._progress)
 
     def stop(self):
         if self._stop is not None:
             self._stop.set()
-            self.status.setText("Stopping…")
+            self.status.setText("Stopping… the tracks found so far are kept.")
 
     def _busy(self, busy: bool):
         self.go.setEnabled(not busy)
@@ -167,10 +171,23 @@ class SetPage(QWidget):
             return
         self.status.setText(f"<span style='color:{theme.BAD}'>Analysis failed:</span> {msg}")
 
+    @staticmethod
+    def _row_key(r: dict) -> tuple:
+        return (r["artist"].lower(), r["title"].lower(), r["start_s"])
+
+    def _set_rows(self, tracks):
+        rows = [dict(vars(t)) for t in tracks]
+        self.model.set_rows([r for r in rows if self._row_key(r) not in self._removed])
+        self._count()
+
+    def _show_partial(self, tracks):
+        if self._stop is not None and not self.go.isEnabled():  # still running
+            self._set_rows(tracks)
+
     def _done(self, res: sa.SetResult):
         self._busy(False)
         self._result = res
-        self.model.set_rows([dict(vars(t)) for t in res.tracks])
+        self._set_rows(res.tracks)
         self.name.setText(res.name[:80])
         dur = f" · {fmt_time(res.duration_s)} long" if res.duration_s else ""
         self.status.setText(f"<b>{len(res.tracks)} tracks found</b> in “{res.name}”{dur}. "
@@ -200,7 +217,9 @@ class SetPage(QWidget):
         m.exec(self.view.viewport().mapToGlobal(pos))
 
     def remove_selected(self):
-        drop = {id(r) for r in selected_rows(self.view, self.proxy)}
+        sel = selected_rows(self.view, self.proxy)
+        drop = {id(r) for r in sel}
+        self._removed |= {self._row_key(r) for r in sel}
         self.model.set_rows([r for r in self.model.rows if id(r) not in drop])
         self._count()
 
