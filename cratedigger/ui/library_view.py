@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QCheckBox, QLabel, QLineEdit, QMenu, QMessageBox,
 
 from ..core import library as lib
 from ..core import rekordbox
+from ..core.db import loads
 from . import theme
 from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path,
                      reveal_in_finder, run_bg, score_color, selected_rows)
@@ -38,7 +39,8 @@ LIB_COLS = [
 
 PENDING_COLS = [
     Col("Status", "state", fmt=lambda r: "Downloaded" if r["state"] == "downloaded" else "Found on disk", width=100),
-    Col("Check", "verdict", fmt=lambda r: _check(r), color=lambda r: _check_color(r), width=120),
+    Col("Check", "verdict", fmt=lambda r: _check(r), color=lambda r: _check_color(r), width=120,
+        tip=lambda r: "\n".join(loads(r.get("lf_flags"), []) or []) or None),
     Col("Match", "score", fmt=lambda r: str(r["score"]) if r["score"] is not None else "",
         color=lambda r: score_color(r["score"]), sort=lambda r: r["score"] or 0, width=50, align="right"),
     Col("Playlist", "playlists", width=140),
@@ -130,12 +132,15 @@ class LibraryPage(QWidget):
         self.pending_title.setObjectName("h2")
         self.approve_btn = QPushButton("Approve selected → library")
         self.approve_btn.setObjectName("primary")
-        self.approve_btn.setToolTip("Virus-scan and quality-check the selected files, then copy the ones that pass "
-                                    "(clean, no quality warnings, match score 85+) into the library. Files that "
-                                    "don't pass stay here for you to review in Search results.")
+        self.approve_btn.setToolTip("Copy the files you selected into the library, even if they have quality "
+                                    "warnings or a low match score (you chose them). Each file is still "
+                                    "virus-scanned first, and infected files are never added.")
         self.approve_btn.clicked.connect(lambda: self.approve_pending(False))
         self.approve_all_btn = QPushButton("Approve all that pass")
-        self.approve_all_btn.setToolTip(self.approve_btn.toolTip())
+        self.approve_all_btn.setToolTip("Virus-scan and quality-check every waiting file, then copy the ones that "
+                                        "pass (clean, no quality warnings, match score 85+) into the library. "
+                                        "The rest stay here: select them and press “Approve selected” to add "
+                                        "them anyway.")
         self.approve_all_btn.clicked.connect(lambda: self.approve_pending(True))
         self.pending_progress = QProgressBar()
         self.pending_progress.setFixedWidth(160)
@@ -182,6 +187,12 @@ class LibraryPage(QWidget):
             rows.append(d)
         self.model.set_rows(rows)
         self.apply_filter()
+        if not getattr(self, "_rescored", False):
+            self._rescored = True
+            try:  # scores saved by older versions could be too low (title counted twice when tags were read)
+                self.svc.rescore_waiting_files()
+            except Exception:
+                pass
         pending = self.svc.pending_files()
         self.pending_model.set_rows(pending)
         self.pending_title.setText(f"Waiting for approval ({len(pending)})")
@@ -303,12 +314,14 @@ class LibraryPage(QWidget):
 
         def done(res):
             finish()
-            msg = f"{res['approved']} file(s) approved and copied into the library."
+            msg = f"Checked {res['checked']} file(s): {res['approved']} approved and copied into the library."
             if res["skipped"]:
                 shown = "\n".join("• " + s for s in res["skipped"][:15])
                 more = f"\n…and {len(res['skipped']) - 15} more" if len(res["skipped"]) > 15 else ""
-                msg += (f"\n\n{len(res['skipped'])} left for you to review (open the track in Search results to "
-                        f"approve it by hand):\n\n{shown}{more}")
+                msg += (f"\n\n{len(res['skipped'])} not added:\n\n{shown}{more}")
+                if everything:
+                    msg += ("\n\nTo add any of these anyway, select them in “Waiting for approval” and press "
+                            "“Approve selected → library”.")
             QMessageBox.information(self, "Approve", msg)
 
         def fail(msg):
@@ -316,7 +329,7 @@ class LibraryPage(QWidget):
             QMessageBox.critical(self, "Approve failed", msg)
 
         self.workers.append(run_bg(self.svc.approve_pending, [r["cid"] for r in rows], on_done=done, on_fail=fail,
-                                   on_progress=prog))
+                                   on_progress=prog, strict=everything))
 
     @needs_fresh_av
     def scan(self):

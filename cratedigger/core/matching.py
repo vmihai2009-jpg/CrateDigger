@@ -133,6 +133,19 @@ def duration_score(target_s: float | None, cand_s: float | None, tol: float) -> 
 def score_candidate(track: TrackRef, path: str, duration_s: float | None, *, tol: float = 6.0,
                     tag_isrc: str | None = None, tag_artist: str | None = None,
                     tag_title: str | None = None) -> MatchResult:
+    """Score the file by its filename and, when it has artist/title tags, by its tags; the better reading wins.
+
+    The two are scored separately: mixing tag text and filename text would count the title twice and the
+    second copy would look like 'extra words in the title'."""
+    by_name = _score(track, path, duration_s, tol, tag_isrc, None, None)
+    if not (tag_artist or tag_title):
+        return by_name
+    by_tags = _score(track, path, duration_s, tol, tag_isrc, tag_artist, tag_title)
+    return by_tags if by_tags.score > by_name.score else by_name
+
+
+def _score(track: TrackRef, path: str, duration_s: float | None, tol: float, tag_isrc: str | None,
+           tag_artist: str | None, tag_title: str | None) -> MatchResult:
     folder, stem, _ext = path_parts(path)
     segs = [s for s in path.replace("\\", "/").split("/") if s]
     # Context = up to two parent folders + filename. Artist often lives in the folder name.
@@ -142,8 +155,8 @@ def score_candidate(track: TrackRef, path: str, duration_s: float | None, *, tol
     stem = _DOMAIN_RE.sub(" ", stem)
     stem = _SQUARE_RE.sub(lambda mm: mm.group(0) if version_kind(mm.group(1)) else " ", stem)
     name_text = strip_track_number(stem)
-    if tag_artist or tag_title:  # local files: tags are better evidence than filenames
-        name_text = f"{tag_artist or ''} - {tag_title or ''} {name_text}"
+    if tag_artist or tag_title:  # read the file's tags instead of its filename
+        name_text = f"{tag_artist or ''} - {tag_title or name_text}"  # artist is also looked up in the path
         ctx_text = f"{ctx_text} {tag_artist or ''}"
     ctx_words = norm(ctx_text).split()
     name_words = norm(name_text).split()

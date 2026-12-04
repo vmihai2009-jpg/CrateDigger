@@ -364,9 +364,23 @@ def test_pending_files_and_approve(tmp_path):
     fake.chmod(0o755)
     security._ENGINE_CACHE = (time.time(), security.EngineInfo(True, engine=str(fake), version="1", db_version="1",
                                                                db_age_days=0))
-    res = svc.approve_pending([p["cid"] for p in pend])
+    db.exec("UPDATE candidates SET score=60 WHERE id=1")   # low match: the strict bulk approve holds it back
+    svc.analyze_candidate(1)
+    db.exec("UPDATE local_files SET verdict='warn'")       # and a quality warning
+    assert svc.approve_pending([1])["approved"] == 0
+    res = svc.approve_pending([p["cid"] for p in pend], strict=False)  # picked by hand: approved anyway
     assert res["approved"] == 1 and len(res["skipped"]) == 1 and "no longer on disk" in res["skipped"][0]
     assert db.scalar("SELECT status FROM tracks WHERE id=1") == "in_library"
     assert [p["track_id"] for p in svc.pending_files()] == [2]
     lib_path = db.scalar("SELECT library_path FROM library")
     assert svc.file_for_track(1) == lib_path and Path(lib_path).exists()
+
+
+def test_tags_do_not_count_title_twice():
+    """Reading tags used to add the title a second time, which looked like 'extra words' and capped the score at 70."""
+    t = TrackRef("So Fresh, So Clean", "Outkast", "Stankonia", 240000)
+    m = score_candidate(t, "/dl/Outkast - Stankonia/07 - Outkast - So Fresh, So Clean.flac", 240,
+                        tag_artist="OutKast", tag_title="So Fresh, So Clean")
+    assert m.score >= 95 and not any("extra words" in f for f in m.flags)
+    assert score_candidate(t, "/dl/01 track.flac", 240, tag_artist="OutKast", tag_title="So Fresh, So Clean").score >= 95
+    assert score_candidate(t, "/dl/01 track.flac", 240, tag_artist="Someone", tag_title="Other Song").score < 50
