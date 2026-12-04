@@ -625,7 +625,7 @@ class Service:
                       t.artists, t.title, t.album, t.status,
                       (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
                         WHERE pt.track_id=t.id) AS playlists,
-                      lf.id AS lf_id, lf.verdict, lf.av_status
+                      lf.id AS lf_id, lf.verdict, lf.av_status, lf.flags AS lf_flags
                FROM candidates c JOIN tracks t ON t.id=c.track_id
                LEFT JOIN local_files lf ON lf.id=(SELECT MAX(id) FROM local_files WHERE candidate_id=c.id)
                WHERE c.local_path IS NOT NULL AND t.status!='in_library' AND c.state NOT IN ('rejected')
@@ -641,10 +641,36 @@ class Service:
             out.append(d)
         return out
 
+    def _rescore_local(self, cid: int, lf) -> int:
+        """Re-score an analysed file with the current matcher (cheap: uses the stored tags, no re-analysis)."""
+        c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+        t = self.db.one("SELECT * FROM tracks WHERE id=?", (c["track_id"],))
+        m = score_candidate(TrackRef.from_row(t), c["local_path"], lf["duration_s"] or c["duration_s"],
+                            tol=self.settings.duration_tolerance_s, tag_isrc=lf["tag_isrc"],
+                            tag_artist=lf["tag_artist"], tag_title=lf["tag_title"])
+        if m.score != c["score"]:
+            self.db.exec("UPDATE candidates SET score=? WHERE id=?", (m.score, cid))
+        return m.score
+
+    def rescore_waiting_files(self) -> int:
+        """Re-score every analysed file that is waiting for approval with the current matcher."""
+        n = 0
+        for r in self.pending_files():
+            if r["lf_id"] is not None:
+                lf = self.db.one("SELECT * FROM local_files WHERE id=?", (r["lf_id"],))
+                n += self._rescore_local(r["cid"], lf) != r["score"]
+        if n:
+            log.info("Re-scored %d waiting files with the current matcher", n)
+        return n
+
     def approve_pending(self, cids: list[int], progress: Callable[[int, int, str], None] | None = None,
-                        min_score: int = 85) -> dict:
-        """Check and approve waiting files into the library. Only files that pass the virus scan and the quality
-        check, and that clearly match their track, are approved; the rest are left for manual review."""
+                        min_score: int = 85, strict: bool = True) -> dict:
+        """Check and approve waiting files into the library.
+
+        strict ("approve all that pass"): only files that pass the virus scan and the quality check, and clearly
+        match their track, are approved; the rest are left for manual review.
+        not strict (the user picked these files by hand): quality warnings and a low match score don't stop
+        them. The virus scan always does, and a track already in the library is never copied twice."""
         approved, skipped = 0, []
         for i, cid in enumerate(cids):
             c = self.db.one("SELECT c.*, t.artists, t.title AS ttitle, t.status AS tstatus FROM candidates c "
@@ -666,12 +692,12 @@ class Service:
                 if self.db.scalar("SELECT status FROM tracks WHERE id=?", (c["track_id"],)) == "in_library":
                     approved += 1  # auto mode approved it during analysis
                     continue
-                score = self.db.scalar("SELECT score FROM candidates WHERE id=?", (cid,)) or 0
+                score = self._rescore_local(cid, lf)
                 if lf["av_status"] != "clean":
                     skipped.append(f"{name}: security scan {lf['av_status']}")
-                elif lf["verdict"] != "ok":
+                elif strict and lf["verdict"] != "ok":
                     skipped.append(f"{name}: quality warnings ({', '.join(loads(lf['flags'], []) or [])})")
-                elif score < min_score:
+                elif strict and score < min_score:
                     skipped.append(f"{name}: uncertain match (score {score})")
                 else:
                     self.approve(lf["id"])
@@ -680,7 +706,7 @@ class Service:
                 skipped.append(f"{name}: {e}")
         if progress:
             progress(len(cids), len(cids), "done")
-        return {"approved": approved, "skipped": skipped}
+        return {"approved": approved, "skipped": skipped, "checked": len(cids)}
 
     # ================================================================ automatic approval (Settings toggle)
     def auto_mode_active(self) -> bool:
