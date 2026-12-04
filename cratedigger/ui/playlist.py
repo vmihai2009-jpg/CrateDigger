@@ -9,8 +9,8 @@ from ..core.quality import TIER_LABELS
 from ..core.service import TRACK_STATUSES
 from ..core.text import camelot, key_name
 from . import theme
-from .common import (Col, DictTableModel, fmt_dur, hbox, make_table, needs_fresh_av, open_path, score_color,
-                     selected_rows)
+from .common import (Col, DictTableModel, fmt_dur, hbox, make_table, needs_fresh_av, open_path, reveal_in_finder,
+                     score_color, selected_rows)
 
 TRACK_SQL = """
 SELECT t.*,
@@ -363,6 +363,11 @@ class PlaylistPage(QWidget):
         n = len(rows)
         many = f" {n} tracks" if n > 1 else ""
         m.addAction(f"Download{many}…", self.bulk_download)
+        path = self.svc.file_for_track(rows[0]["id"])
+        a = m.addAction("Open folder", lambda: reveal_in_finder(path))
+        if not path:
+            a.setEnabled(False)
+            a.setText("Open folder (no file yet)")
         m.addAction("Show results", lambda: self.open_track.emit(rows[0]["id"]))
         m.addAction("Search now", self.search_selected)
         m.addAction("Search with custom query…", lambda: self.custom_search(rows[0]))

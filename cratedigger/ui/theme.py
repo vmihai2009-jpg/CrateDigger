@@ -23,6 +23,7 @@ QMainWindow, QWidget#central, QStackedWidget > QWidget {{ background: {BG}; }}
 QWidget {{ background: {BG}; }}
 QLabel {{ background: transparent; }}
 QLabel#h1 {{ font-size: 17px; font-weight: 600; }}
+QLabel#h2 {{ font-size: 14px; font-weight: 600; }}
 QLabel#muted {{ color: {MUTED}; }}
 QLabel#statValue {{ font-size: 26px; font-weight: 600; color: {ACCENT}; }}
 QLabel#statLabel {{ color: {MUTED}; font-size: 11px; text-transform: uppercase; }}

@@ -494,5 +494,5 @@ class ResultsPage(QWidget):
         folder, stem, _ = path_parts(c["path"])
         m.addAction("Copy filename as query", lambda: QGuiApplication.clipboard().setText(stem))
         if c["local_path"]:
-            m.addAction("Reveal in Finder", lambda: reveal_in_finder(c["local_path"]))
+            m.addAction("Open folder", lambda: reveal_in_finder(c["local_path"]))
         m.exec(self.cview.viewport().mapToGlobal(pos))

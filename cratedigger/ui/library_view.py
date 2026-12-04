@@ -4,13 +4,13 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (QCheckBox, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton,
-                               QVBoxLayout, QWidget)
+                               QSplitter, QVBoxLayout, QWidget)
 
 from ..core import library as lib
 from ..core import rekordbox
 from . import theme
 from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path,
-                     reveal_in_finder, run_bg, selected_rows)
+                     reveal_in_finder, run_bg, score_color, selected_rows)
 
 LIB_COLS = [
     Col("Dup", "dup", fmt=lambda r: f"#{r['dup']}" if r.get("dup") else "", color=lambda r: theme.WARN, width=40,
@@ -35,6 +35,36 @@ LIB_COLS = [
     Col("File", "library_path", fmt=lambda r: Path(r["library_path"]).name, tip=lambda r: r["library_path"],
         color=lambda r: None if r.get("exists") else theme.BAD, width=300),
 ]
+
+PENDING_COLS = [
+    Col("Status", "state", fmt=lambda r: "Downloaded" if r["state"] == "downloaded" else "Found on disk", width=100),
+    Col("Check", "verdict", fmt=lambda r: _check(r), color=lambda r: _check_color(r), width=120),
+    Col("Match", "score", fmt=lambda r: str(r["score"]) if r["score"] is not None else "",
+        color=lambda r: score_color(r["score"]), sort=lambda r: r["score"] or 0, width=50, align="right"),
+    Col("Playlist", "playlists", width=140),
+    Col("Artist", "artists", fmt=lambda r: lib.display_artist(r["artists"] or ""), width=170),
+    Col("Title", "title", width=220),
+    Col("Format", "ext", width=56),
+    Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=66, align="right"),
+    Col("File", "local_path", fmt=lambda r: Path(r["local_path"]).name, tip=lambda r: r["local_path"],
+        color=lambda r: None if r.get("exists") else theme.BAD, width=300),
+]
+
+
+def _check(r) -> str:
+    if r["lf_id"] is None:
+        return "not checked yet"
+    if r["av_status"] != "clean":
+        return f"security: {r['av_status']}"
+    return {"ok": "OK", "warn": "quality warnings", "bad": "bad quality"}.get(r["verdict"], r["verdict"] or "")
+
+
+def _check_color(r):
+    if r["lf_id"] is None:
+        return None
+    if r["av_status"] != "clean" or r["verdict"] == "bad":
+        return theme.BAD
+    return theme.OK if r["verdict"] == "ok" else theme.WARN
 
 
 class LibraryPage(QWidget):
@@ -86,7 +116,55 @@ class LibraryPage(QWidget):
         self.view, self.proxy = make_table(self.model)
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.menu)
-        lay.addWidget(self.view, 1)
+        self.empty = QLabel()
+        self.empty.setObjectName("muted")
+        self.empty.setWordWrap(True)
+        top = QWidget()
+        tl = QVBoxLayout(top)
+        tl.setContentsMargins(0, 0, 0, 0)
+        tl.addWidget(self.empty)
+        tl.addWidget(self.view, 1)
+
+        # Files that are on disk (downloaded, or found by "Scan folders") but not approved into the library yet.
+        self.pending_title = QLabel()
+        self.pending_title.setObjectName("h2")
+        self.approve_btn = QPushButton("Approve selected → library")
+        self.approve_btn.setObjectName("primary")
+        self.approve_btn.setToolTip("Virus-scan and quality-check the selected files, then copy the ones that pass "
+                                    "(clean, no quality warnings, match score 85+) into the library. Files that "
+                                    "don't pass stay here for you to review in Search results.")
+        self.approve_btn.clicked.connect(lambda: self.approve_pending(False))
+        self.approve_all_btn = QPushButton("Approve all that pass")
+        self.approve_all_btn.setToolTip(self.approve_btn.toolTip())
+        self.approve_all_btn.clicked.connect(lambda: self.approve_pending(True))
+        self.pending_progress = QProgressBar()
+        self.pending_progress.setFixedWidth(160)
+        self.pending_progress.setVisible(False)
+        self.pending_label = QLabel()
+        self.pending_label.setObjectName("muted")
+        self.pending_model = DictTableModel(PENDING_COLS)
+        self.pending_view, self.pending_proxy = make_table(self.pending_model)
+        self.pending_view.setEditTriggers(self.pending_view.EditTrigger.NoEditTriggers)
+        self.pending_view.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.pending_view.customContextMenuRequested.connect(self.pending_menu)
+        bottom = QWidget()
+        bl = QVBoxLayout(bottom)
+        bl.setContentsMargins(0, 6, 0, 0)
+        bl.addWidget(hbox(self.pending_title, None, self.pending_progress, self.pending_label, self.approve_btn,
+                          self.approve_all_btn))
+        hint2 = QLabel("These files are on your Mac but not in the library yet. Approving checks each file and "
+                       "copies it into the library folder; the original is never changed.")
+        hint2.setObjectName("muted")
+        hint2.setWordWrap(True)
+        bl.addWidget(hint2)
+        bl.addWidget(self.pending_view, 1)
+
+        split = QSplitter(Qt.Vertical)
+        split.addWidget(top)
+        split.addWidget(bottom)
+        split.setChildrenCollapsible(False)
+        split.setSizes([500, 300])
+        lay.addWidget(split, 1)
 
     def _open_root(self):
         root = Path(self.svc.settings.library_root).expanduser()
@@ -104,6 +182,22 @@ class LibraryPage(QWidget):
             rows.append(d)
         self.model.set_rows(rows)
         self.apply_filter()
+        pending = self.svc.pending_files()
+        self.pending_model.set_rows(pending)
+        self.pending_title.setText(f"Waiting for approval ({len(pending)})")
+        for w in (self.approve_btn, self.approve_all_btn):
+            w.setEnabled(bool(pending) and self.pending_progress.isHidden())
+        if rows:
+            self.empty.setVisible(False)
+        else:
+            self.empty.setVisible(True)
+            self.empty.setText(
+                "Your library is empty. Downloaded files are not added automatically: each one is checked and then "
+                "copied in when you approve it. Select files under “Waiting for approval” below and press "
+                "“Approve selected → library” (or approve one at a time in Search results). Playlists are on the "
+                "Playlist page." if pending else
+                "Your library is empty. Download tracks from the Playlist page, or press “Scan folders for matches” "
+                "to find files you already have; they will then appear below, ready to approve.")
 
     def apply_filter(self):
         t = self.text.text().lower()
@@ -133,7 +227,7 @@ class LibraryPage(QWidget):
         if not rows:
             return
         m = QMenu(self)
-        m.addAction("Reveal in Finder", lambda: reveal_in_finder(rows[0]["library_path"]))
+        m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["library_path"]))
         if rows[0]["source_path"]:
             m.addAction("Reveal original source", lambda: reveal_in_finder(rows[0]["source_path"]))
         fm = m.addMenu("Move to folder")
@@ -175,6 +269,55 @@ class LibraryPage(QWidget):
         self.refresh()
         self.changed.emit()
 
+    def pending_menu(self, pos):
+        rows = selected_rows(self.pending_view, self.pending_proxy)
+        if not rows:
+            return
+        m = QMenu(self)
+        m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["local_path"]))
+        m.addAction(f"Approve{' ' + str(len(rows)) + ' files' if len(rows) > 1 else ''} → library",
+                    lambda: self.approve_pending(False))
+        m.exec(self.pending_view.viewport().mapToGlobal(pos))
+
+    @needs_fresh_av
+    def approve_pending(self, everything: bool):
+        rows = self.pending_model.rows if everything else selected_rows(self.pending_view, self.pending_proxy)
+        if not rows:
+            QMessageBox.information(self, "Nothing selected", "Select one or more files in “Waiting for approval” "
+                                    "first, or press “Approve all that pass”.")
+            return
+        for w in (self.approve_btn, self.approve_all_btn):
+            w.setEnabled(False)
+        self.pending_progress.setVisible(True)
+
+        def prog(i, n, msg):
+            self.pending_progress.setMaximum(max(n, 1))
+            self.pending_progress.setValue(i)
+            self.pending_label.setText(f"{i}/{n}")
+
+        def finish():
+            self.pending_progress.setVisible(False)
+            self.pending_label.setText("")
+            self.refresh()
+            self.changed.emit()
+
+        def done(res):
+            finish()
+            msg = f"{res['approved']} file(s) approved and copied into the library."
+            if res["skipped"]:
+                shown = "\n".join("• " + s for s in res["skipped"][:15])
+                more = f"\n…and {len(res['skipped']) - 15} more" if len(res["skipped"]) > 15 else ""
+                msg += (f"\n\n{len(res['skipped'])} left for you to review (open the track in Search results to "
+                        f"approve it by hand):\n\n{shown}{more}")
+            QMessageBox.information(self, "Approve", msg)
+
+        def fail(msg):
+            finish()
+            QMessageBox.critical(self, "Approve failed", msg)
+
+        self.workers.append(run_bg(self.svc.approve_pending, [r["cid"] for r in rows], on_done=done, on_fail=fail,
+                                   on_progress=prog))
+
     @needs_fresh_av
     def scan(self):
         folders = list(self.svc.settings.watch_folders) + list(self.svc.settings.existing_collection)
@@ -195,6 +338,7 @@ class LibraryPage(QWidget):
             self.scan_btn.setEnabled(True)
             self.progress.setVisible(False)
             self.progress_label.setText(f"{n} new local matches")
+            self.refresh()
             self.changed.emit()
 
         def fail(msg):
