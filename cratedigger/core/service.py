@@ -604,6 +604,84 @@ class Service:
             log.exception("could not add approved track to exported playlist folders")
         return lid
 
+    # ================================================================ files waiting for approval
+    def file_for_track(self, track_id: int) -> str | None:
+        """Where this track's file is on disk: the library copy if approved, else the downloaded/found file."""
+        p = self.db.scalar("SELECT library_path FROM library WHERE track_id=? ORDER BY id DESC", (track_id,))
+        if p and Path(p).exists():
+            return p
+        for r in self.db.q(
+                """SELECT local_path FROM candidates WHERE track_id=? AND local_path IS NOT NULL
+                   AND state NOT IN ('rejected') ORDER BY (state='downloaded') DESC, score DESC""", (track_id,)):
+            if Path(r["local_path"]).exists():
+                return r["local_path"]
+        return p
+
+    def pending_files(self) -> list[dict]:
+        """One row per track that has a file on disk (downloaded or found by a folder scan) but is not in the
+        library yet: the best file for each track (downloads first, then highest match score)."""
+        rows = self.db.q(
+            """SELECT c.id AS cid, c.track_id, c.source, c.state, c.score, c.local_path, c.ext, c.size,
+                      t.artists, t.title, t.album, t.status,
+                      (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
+                        WHERE pt.track_id=t.id) AS playlists,
+                      lf.id AS lf_id, lf.verdict, lf.av_status
+               FROM candidates c JOIN tracks t ON t.id=c.track_id
+               LEFT JOIN local_files lf ON lf.id=(SELECT MAX(id) FROM local_files WHERE candidate_id=c.id)
+               WHERE c.local_path IS NOT NULL AND t.status!='in_library' AND c.state NOT IN ('rejected')
+                 AND (c.state='downloaded' OR c.source='local')
+               ORDER BY c.track_id, (c.state='downloaded') DESC, c.score DESC""")
+        out, seen = [], set()
+        for r in rows:
+            if r["track_id"] in seen:
+                continue
+            seen.add(r["track_id"])
+            d = dict(r)
+            d["exists"] = Path(r["local_path"]).exists()
+            out.append(d)
+        return out
+
+    def approve_pending(self, cids: list[int], progress: Callable[[int, int, str], None] | None = None,
+                        min_score: int = 85) -> dict:
+        """Check and approve waiting files into the library. Only files that pass the virus scan and the quality
+        check, and that clearly match their track, are approved; the rest are left for manual review."""
+        approved, skipped = 0, []
+        for i, cid in enumerate(cids):
+            c = self.db.one("SELECT c.*, t.artists, t.title AS ttitle, t.status AS tstatus FROM candidates c "
+                            "JOIN tracks t ON t.id=c.track_id WHERE c.id=?", (cid,))
+            if c is None:
+                continue
+            name = f"{lib.display_artist(c['artists'])} - {c['ttitle']}"
+            if progress:
+                progress(i, len(cids), name)
+            if c["tstatus"] == "in_library":
+                continue
+            if not c["local_path"] or not Path(c["local_path"]).exists():
+                skipped.append(f"{name}: file is no longer on disk")
+                continue
+            try:
+                lf = self.local_file_for_candidate(cid)
+                if lf is None or lf["path"] != c["local_path"]:
+                    lf = self.db.one("SELECT * FROM local_files WHERE id=?", (self.analyze_candidate(cid),))
+                if self.db.scalar("SELECT status FROM tracks WHERE id=?", (c["track_id"],)) == "in_library":
+                    approved += 1  # auto mode approved it during analysis
+                    continue
+                score = self.db.scalar("SELECT score FROM candidates WHERE id=?", (cid,)) or 0
+                if lf["av_status"] != "clean":
+                    skipped.append(f"{name}: security scan {lf['av_status']}")
+                elif lf["verdict"] != "ok":
+                    skipped.append(f"{name}: quality warnings ({', '.join(loads(lf['flags'], []) or [])})")
+                elif score < min_score:
+                    skipped.append(f"{name}: uncertain match (score {score})")
+                else:
+                    self.approve(lf["id"])
+                    approved += 1
+            except Exception as e:  # LibraryError (duplicate, blocked), analysis errors
+                skipped.append(f"{name}: {e}")
+        if progress:
+            progress(len(cids), len(cids), "done")
+        return {"approved": approved, "skipped": skipped}
+
     # ================================================================ automatic approval (Settings toggle)
     def auto_mode_active(self) -> bool:
         s = self.settings

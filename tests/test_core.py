@@ -335,3 +335,38 @@ def test_inbox_import_from_minapp(tmp_path, monkeypatch):
     assert svc.db.scalar("SELECT COUNT(*) FROM playlists") == 1
     assert svc.db.scalar("SELECT COUNT(*) FROM tracks") == 2
     assert svc.db.scalar("SELECT COUNT(*) FROM playlist_tracks") == 2
+
+
+def test_pending_files_and_approve(tmp_path):
+    """Downloaded / scanned files show up as 'waiting for approval' and can be approved in bulk."""
+    from cratedigger.core import security
+    from cratedigger.core.service import Service
+    settings = Settings(library_root=str(tmp_path / "lib"))
+    db = Database(tmp_path / "w.sqlite3")
+    svc = Service(db, settings, NicotineBridge(tmp_path / "b", tmp_path / "p"))
+    db.exec("INSERT INTO playlists(name) VALUES ('Dubs')")
+    db.exec("INSERT INTO tracks(title, artists, duration_ms, status) VALUES ('Anti War Dub','Mala;Spen G',20000,'downloading')")
+    db.exec("INSERT INTO tracks(title, artists, duration_ms, status) VALUES ('Alma','JottaFrank',20000,'review')")
+    db.exec("INSERT INTO playlist_tracks(playlist_id, track_id, position) VALUES (1,1,1),(1,2,2)")
+    good = tmp_path / "dl" / "Mala - Anti War Dub.flac"
+    good.parent.mkdir()
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=c=pink:r=44100:a=0.3:d=20",
+                    "-ac", "2", "-sample_fmt", "s16", str(good)], check=True)
+    db.exec("INSERT INTO candidates(track_id, source, username, path, ext, score, state, local_path) "
+            "VALUES (1,'soulseek','u','@@u\\\\a.flac','flac',100,'downloaded',?)", (str(good),))
+    db.exec("INSERT INTO candidates(track_id, source, username, path, ext, score, state, local_path) "
+            "VALUES (2,'local','',?,'mp3',60,'new',?)", (str(tmp_path / "x.mp3"),) * 2)
+    assert svc.file_for_track(1) == str(good) and svc.file_for_track(2) is None  # file gone
+    pend = svc.pending_files()
+    assert [p["track_id"] for p in pend] == [1, 2] and pend[0]["playlists"] == "Dubs" and not pend[1]["exists"]
+    fake = tmp_path / "clam"
+    fake.write_text("#!/bin/sh\necho OK\nexit 0\n")
+    fake.chmod(0o755)
+    security._ENGINE_CACHE = (time.time(), security.EngineInfo(True, engine=str(fake), version="1", db_version="1",
+                                                               db_age_days=0))
+    res = svc.approve_pending([p["cid"] for p in pend])
+    assert res["approved"] == 1 and len(res["skipped"]) == 1 and "no longer on disk" in res["skipped"][0]
+    assert db.scalar("SELECT status FROM tracks WHERE id=1") == "in_library"
+    assert [p["track_id"] for p in svc.pending_files()] == [2]
+    lib_path = db.scalar("SELECT library_path FROM library")
+    assert svc.file_for_track(1) == lib_path and Path(lib_path).exists()
