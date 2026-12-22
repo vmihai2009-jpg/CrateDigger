@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 from PySide6.QtCore import Signal
 from PySide6.QtGui import QFont
@@ -186,8 +187,18 @@ class SettingsPage(QWidget):
         except (KeyError, IndexError, ValueError):
             QMessageBox.critical(self, "Invalid pattern", "Pattern may only use {artist} and {title}")
             return
-        s.library_root = self.library_root.text().strip()
-        s.watch_folders = [x.strip() for x in self.watch.toPlainText().splitlines() if x.strip()]
+        root = self.library_root.text().strip()
+        if not root or not Path(root).expanduser().is_absolute():
+            QMessageBox.critical(self, "Choose a library folder", "The library folder can't be empty. Press “Choose…” "
+                                 "and pick the folder where finished songs should go.")
+            return
+        watch = [x.strip() for x in self.watch.toPlainText().splitlines() if x.strip()]
+        gone = [x for x in watch if not Path(x).expanduser().is_dir()]
+        if gone and QMessageBox.question(self, "Folder not found", "These watch folders don't exist right now:\n\n"
+                                         + "\n".join(gone) + "\n\nSave anyway?") != QMessageBox.Yes:
+            return
+        s.library_root = root
+        s.watch_folders = watch
         s.existing_collection = [x.strip() for x in self.existing.toPlainText().splitlines() if x.strip()]
         s.filename_pattern = self.pattern.text().strip() or "{artist} - {title}"
         s.search_interval_s = self.interval.value()

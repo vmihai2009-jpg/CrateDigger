@@ -184,5 +184,7 @@ class MainWindow(QMainWindow):
                     self.results.load_candidates()
                 if changed and self._ticks % 3 == 0:
                     self.results.refresh()
+            elif page is self.library:
+                self.library.refresh()
         elif page is self.dashboard and self._ticks % 3 == 0:
             self.dashboard.refresh()

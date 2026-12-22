@@ -143,6 +143,35 @@ def make_table(model: DictTableModel, multi=True) -> tuple[QTableView, SortProxy
     return view, proxy
 
 
+def visible_rows(proxy: SortProxy) -> list[dict]:
+    """The rows on screen, in the order shown: the filter applies."""
+    return [proxy.sourceModel().rows[proxy.mapToSource(proxy.index(i, 0)).row()] for i in range(proxy.rowCount())]
+
+
+def is_editing(view: QTableView) -> bool:
+    return view.state() == QAbstractItemView.State.EditingState
+
+
+def set_rows_keep(view: QTableView, proxy: SortProxy, rows: list[dict], key: str = "id") -> None:
+    """Replace the rows without losing the selection, the scroll position or the order the user sorted by."""
+    sel = {r[key] for r in selected_rows(view, proxy)}
+    x, y = view.horizontalScrollBar().value(), view.verticalScrollBar().value()
+    sm = view.selectionModel()
+    blocked = sm.blockSignals(True)
+    model = proxy.sourceModel()
+    model.set_rows(rows)
+    if sel:
+        for i, r in enumerate(rows):
+            if r[key] in sel:
+                idx = proxy.mapFromSource(model.index(i, 0))
+                if idx.isValid():
+                    sm.select(idx, sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
+    sm.blockSignals(blocked)
+    view.viewport().update()
+    view.horizontalScrollBar().setValue(x)
+    view.verticalScrollBar().setValue(y)
+
+
 def selected_rows(view: QTableView, proxy: SortProxy) -> list[dict]:
     rows = sorted({proxy.mapToSource(i).row() for i in view.selectionModel().selectedRows()})
     return [proxy.sourceModel().rows[r] for r in rows]

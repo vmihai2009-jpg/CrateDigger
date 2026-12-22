@@ -11,7 +11,7 @@ from ..core import rekordbox
 from ..core.db import loads
 from . import theme
 from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path,
-                     reveal_in_finder, run_bg, score_color, selected_rows)
+                     is_editing, reveal_in_finder, run_bg, score_color, selected_rows, set_rows_keep)
 
 LIB_COLS = [
     Col("Dup", "dup", fmt=lambda r: f"#{r['dup']}" if r.get("dup") else "", color=lambda r: theme.WARN, width=40,
@@ -177,6 +177,8 @@ class LibraryPage(QWidget):
         open_path(str(root))
 
     def refresh(self):
+        if is_editing(self.view):
+            return
         self.root_label.setText(f"  {self.svc.settings.library_root}")
         groups = lib.duplicate_groups(self.svc.db)
         rows = []
@@ -185,7 +187,7 @@ class LibraryPage(QWidget):
             d["dup"] = groups.get(r["id"])
             d["exists"] = Path(r["library_path"]).exists()
             rows.append(d)
-        self.model.set_rows(rows)
+        set_rows_keep(self.view, self.proxy, rows)
         self.apply_filter()
         if not getattr(self, "_rescored", False):
             self._rescored = True
@@ -194,7 +196,7 @@ class LibraryPage(QWidget):
             except Exception:
                 pass
         pending = self.svc.pending_files()
-        self.pending_model.set_rows(pending)
+        set_rows_keep(self.pending_view, self.pending_proxy, pending, "cid")
         self.pending_title.setText(f"Waiting for approval ({len(pending)})")
         for w in (self.approve_btn, self.approve_all_btn):
             w.setEnabled(bool(pending) and self.pending_progress.isHidden())

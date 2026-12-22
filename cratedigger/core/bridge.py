@@ -26,6 +26,8 @@ class BridgeStatus:
     pending: int = 0
     active: int = 0
     message: str = ""
+    session: str = ""       # changes every time the plugin starts
+    blocked: bool = False   # the plugin's VPN safety switch is holding the connection
 
 
 class NicotineBridge:
@@ -34,9 +36,32 @@ class NicotineBridge:
         self.req_dir = self.dir / "requests"
         self.res_dir = self.dir / "results"
         self.plugin_dir = Path(plugin_dir)
-        self._offsets: dict[str, int] = {}
+        self._offsets_path = self.dir / "offsets.json"  # how far each results file has been read
+        self._offsets: dict[str, int] = self._load_offsets()
+        self._offsets_dirty = False
+        self.has_position = self._offsets_path.exists()  # False on the first run after updating from before 0.4.6
         for d in (self.req_dir, self.res_dir):
             d.mkdir(parents=True, exist_ok=True)
+
+    def _load_offsets(self) -> dict[str, int]:
+        try:
+            data = json.loads(self._offsets_path.read_text("utf-8"))
+            return {str(k): int(v) for k, v in data.items()}
+        except (OSError, ValueError, AttributeError, TypeError):
+            return {}
+
+    def commit(self) -> None:
+        """Remember what has been read. Call after the events were applied, so none is lost or replayed at launch."""
+        if not self._offsets_dirty:
+            return
+        tmp = self._offsets_path.with_suffix(".tmp")
+        try:
+            tmp.write_text(json.dumps(self._offsets), "utf-8")
+            os.replace(tmp, self._offsets_path)
+            self._offsets_dirty = False
+            self.has_position = True
+        except OSError as e:
+            log.warning("could not save the bridge position: %s", e)
 
     # ---------------------------------------------------------------- plugin install
     @property
@@ -75,9 +100,14 @@ class NicotineBridge:
         if not hb or hb.get("state") != "running" or time.time() - float(hb.get("ts", 0)) > HEARTBEAT_STALE_S:
             return BridgeStatus(True, False, False,
                                 message="Nicotine+ not running, or the CrateDigger Bridge plugin is not enabled")
+        session = str(hb.get("session") or "")
+        if hb.get("network_ok") is False:
+            reason = hb.get("network_reason") or "network not verified"
+            return BridgeStatus(True, True, False, int(hb.get("pending", 0)), int(hb.get("active", 0)),
+                                f"Paused by the VPN safety switch: {reason}", session, True)
         logged = bool(hb.get("logged_in"))
         return BridgeStatus(True, True, logged, int(hb.get("pending", 0)), int(hb.get("active", 0)),
-                            "Connected" if logged else "Nicotine+ is running but not logged in to Soulseek")
+                            "Connected" if logged else "Nicotine+ is running but not logged in to Soulseek", session)
 
     # ---------------------------------------------------------------- requests
     def _write_request(self, obj: dict) -> str:
@@ -111,6 +141,15 @@ class NicotineBridge:
         return self._write_request({"type": "download", "id": request_id or uuid.uuid4().hex, "username": username,
                                     "path": path, "size": size, "attrs": attrs, "authorization": authorization})
 
+    def watch_download(self, request_id: str, username: str, path: str) -> None:
+        """Ask the plugin to report on a download it may have forgotten (Nicotine+ was restarted)."""
+        self._write_request({"type": "watch", "id": request_id, "username": username, "path": path})
+
+    def cancel_download(self, request_id: str, username: str, path: str) -> None:
+        for p in self.req_dir.glob(f"*_{request_id}.json"):  # not picked up yet: just take the request back
+            p.unlink(missing_ok=True)
+        self._write_request({"type": "cancel_download", "username": username, "path": path})
+
     def pending_requests(self) -> int:
         return len(list(self.req_dir.glob("*.json")))
 
@@ -136,6 +175,7 @@ class NicotineBridge:
             if end < 0:
                 continue
             self._offsets[key] = off + end + 1
+            self._offsets_dirty = True
             stream = p.stem
             for line in data[: end + 1].splitlines():
                 try:
@@ -151,3 +191,4 @@ class NicotineBridge:
         except OSError:
             pass
         self._offsets.pop(p.name, None)
+        self._offsets_dirty = True

@@ -93,9 +93,14 @@ CREATE TABLE IF NOT EXISTS candidates (
     flags TEXT,                     -- JSON list
     dup_of INTEGER,
     state TEXT NOT NULL DEFAULT 'new',  -- new | selected | rejected | authorized | queued_download | downloading | downloaded | failed
+                                        -- | abandoned (failed for good) | cancelled
     dl_status TEXT,
     dl_percent INTEGER,
     dl_failed_at REAL,
+    dl_request_id TEXT,             -- the latest download request; events for older ones are ignored
+    dl_place INTEGER,               -- place in the sharer's queue
+    dl_hidden INTEGER DEFAULT 0,    -- taken off the Downloads page by the user
+    dl_requested_at TEXT,
     local_path TEXT,
     found_at TEXT DEFAULT (datetime('now')),
     UNIQUE (track_id, source, username, path)
@@ -178,7 +183,8 @@ class Database:
         wanted = {
             "local_files": [("av_status", "TEXT"), ("av_detail", "TEXT")],
             "candidates": [("dl_status", "TEXT"), ("dl_percent", "INTEGER"), ("local_path", "TEXT"),
-                           ("dl_failed_at", "REAL")],
+                           ("dl_failed_at", "REAL"), ("dl_request_id", "TEXT"), ("dl_place", "INTEGER"),
+                           ("dl_hidden", "INTEGER DEFAULT 0"), ("dl_requested_at", "TEXT")],
         }
         for table, cols in wanted.items():
             have = {r[1] for r in self.conn().execute(f"PRAGMA table_info({table})")}

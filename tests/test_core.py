@@ -295,18 +295,19 @@ def test_download_retry_next_sharer(tmp_path):
                 "VALUES (1,'soulseek',?,?,1,'flac',100,1,'[]')", (u, f"@@{u}\\JottaFrank - Alma.flac"))
     svc.authorize(1, AUTH_BASES[2], "x")
     svc.request_download(1, refresh_av=False)
-    svc._download_event({"ev": "status", "id": "d1_a", "status": "File not shared."})   # permanent -> retry now
+    rid = lambda cid: db.scalar("SELECT dl_request_id FROM candidates WHERE id=?", (cid,))  # noqa: E731
+    svc._download_event({"ev": "status", "id": rid(1), "status": "File not shared."})   # permanent -> retry now
     assert db.scalar("SELECT state FROM candidates WHERE id=1") == "abandoned"
     nxt = db.one("SELECT * FROM candidates WHERE state='queued_download'")
     assert nxt["username"] == "u2" and "automatic retry" in svc.authorization_for(nxt["id"])["note"]
-    svc._download_event({"ev": "status", "id": f"d{nxt['id']}_b", "status": "Connection timeout"})  # transient: wait
+    svc._download_event({"ev": "status", "id": rid(nxt["id"]), "status": "Connection timeout"})  # transient: wait
     assert db.scalar("SELECT state FROM candidates WHERE id=?", (nxt["id"],)) == "failed"
     assert svc.retry_stale_downloads() == 0
     db.exec("UPDATE candidates SET dl_failed_at=0 WHERE id=?", (nxt["id"],))
     assert svc.retry_stale_downloads() == 1                                               # grace over -> u3
     assert db.one("SELECT username FROM candidates WHERE state='queued_download'")[0] == "u3"
     c3 = db.scalar("SELECT id FROM candidates WHERE username='u3'")
-    svc._download_event({"ev": "status", "id": f"d{c3}_c", "status": "Banned"})          # 3rd failure: stop
+    svc._download_event({"ev": "status", "id": rid(c3), "status": "Banned"})          # 3rd failure: stop
     assert db.scalar("SELECT COUNT(*) FROM candidates WHERE state='queued_download'") == 0
     assert db.scalar("SELECT status FROM tracks") == "review"
 

@@ -10,7 +10,7 @@ from ..core.service import TRACK_STATUSES
 from ..core.text import camelot, key_name
 from . import theme
 from .common import (Col, DictTableModel, fmt_dur, hbox, make_table, needs_fresh_av, open_path, reveal_in_finder,
-                     score_color, selected_rows)
+                     is_editing, score_color, selected_rows, set_rows_keep, visible_rows)
 
 TRACK_SQL = """
 SELECT t.*,
@@ -59,6 +59,11 @@ TRACK_COLS = [
     Col("Label", "label", width=120),
     Col("ISRC", "isrc", width=104),
 ]
+
+
+def left_out_text(left_out: dict) -> str:
+    """Why some tracks are not in a download, one line per reason."""
+    return "\n".join(f"• {n} {reason}" for reason, n in left_out.items() if n)
 
 
 class PlaylistPage(QWidget):
@@ -157,9 +162,10 @@ class PlaylistPage(QWidget):
         self.playlist_box.blockSignals(False)
 
     def refresh(self):
+        if is_editing(self.view):  # never throw away what the user is typing; the next refresh catches up
+            return
         rows = track_rows(self.svc.db, self.svc.settings.min_match_score, self.playlist_box.currentData())
-        sel = {r["id"] for r in selected_rows(self.view, self.proxy)}
-        self.model.set_rows(rows)
+        set_rows_keep(self.view, self.proxy, rows)
         folders = sorted({r["genre_folder"] or "Unsorted" for r in rows})
         cur = self.genre.currentData()
         self.genre.blockSignals(True)
@@ -170,13 +176,6 @@ class PlaylistPage(QWidget):
         self.genre.setCurrentIndex(max(0, self.genre.findData(cur)))
         self.genre.blockSignals(False)
         self.apply_filter()
-        if sel:
-            sm = self.view.selectionModel()
-            for i, r in enumerate(rows):
-                if r["id"] in sel:
-                    idx = self.proxy.mapFromSource(self.model.index(i, 0))
-                    if idx.isValid():
-                        sm.select(idx, sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
 
     def apply_filter(self):
         txt = self.text.text().lower().strip()
@@ -231,20 +230,27 @@ class PlaylistPage(QWidget):
 
     @needs_fresh_av
     def search_selected(self):
+        if not selected_rows(self.view, self.proxy):
+            QMessageBox.information(self, "Nothing selected", "Click one or more tracks in the list first.")
+            return
         self._queue([r["id"] for r in selected_rows(self.view, self.proxy)])
 
     @needs_fresh_av
     def search_new(self):
-        ids = [r["id"] for r in self.model.rows if r["status"] == "new"]
+        shown = visible_rows(self.proxy)
+        ids = [r["id"] for r in shown if r["status"] == "new"]
         if not ids:
-            QMessageBox.information(self, "Nothing to search", "All tracks have been searched already. "
+            hidden = sum(r["status"] == "new" for r in self.model.rows)
+            QMessageBox.information(self, "Nothing to search", f"None of the {len(shown)} tracks shown is new, but the "
+                                    f"filter is hiding {hidden} that are. Clear the filter to search them." if hidden else
+                                    "All tracks have been searched already. "
                                     "Use ‘Retry missing/failed’ or select tracks and ‘Search selected’.")
             return
         self._queue(ids)
 
     @needs_fresh_av
     def retry(self):
-        ids = [r["id"] for r in self.model.rows if r["status"] in ("missing", "failed")]
+        ids = [r["id"] for r in visible_rows(self.proxy) if r["status"] in ("missing", "failed")]
         sel = [r["id"] for r in selected_rows(self.view, self.proxy)]
         ids = sel or ids
         n = self.svc.queue_search(ids, fallback=True)
@@ -295,23 +301,21 @@ class PlaylistPage(QWidget):
         if rows:
             tids = [r["id"] for r in rows]
         elif pid is not None:
-            tids = [r["id"] for r in self.model.rows]
+            tids = [r["id"] for r in visible_rows(self.proxy)]  # only what the filter shows
         else:
             QMessageBox.information(self, "Nothing selected", "Select tracks, or choose a playlist.")
             return
-        plan = [(tid, self.svc.best_download_candidate(tid)) for tid in tids]
-        plan = [(t, c) for t, c in plan if c is not None and self.svc.db.scalar(
-            "SELECT status FROM tracks WHERE id=?", (t,)) not in ("in_library", "downloading", "downloaded")]
+        plan, left_out = self.svc.download_plan(tids)
         if not plan:
-            QMessageBox.information(self, "Nothing to download", "No selected tracks have a safe match ≥ 85 that "
-                                    "isn't already downloading or in the library.")
+            QMessageBox.information(self, "Nothing to download", "None of these tracks can be downloaded now:\n\n"
+                                    + left_out_text(left_out))
             return
         st = self.svc.bridge.status()
         if not st.logged_in:
             QMessageBox.warning(self, "Nicotine+ not connected", st.message)
             return
         from .results import BulkAuthorizeDialog
-        dlg = BulkAuthorizeDialog(self.svc, plan, self)
+        dlg = BulkAuthorizeDialog(self.svc, plan, self, left_out_text(left_out))
         if dlg.exec() != QDialog.Accepted:
             return
         res = self.svc.bulk_authorize_download([t for t, _ in plan], dlg.basis.currentText(), dlg.note.text().strip())
@@ -340,8 +344,7 @@ class PlaylistPage(QWidget):
         open_path(res["folder"])
 
     def copy_queries(self):
-        rows = selected_rows(self.view, self.proxy) or [self.model.rows[self.proxy.mapToSource(self.proxy.index(i, 0)).row()]
-                                                        for i in range(self.proxy.rowCount())]
+        rows = selected_rows(self.view, self.proxy) or visible_rows(self.proxy)
         QGuiApplication.clipboard().setText("\n".join(r["search_query"] or "" for r in rows))
 
     def on_edit(self, row, key, value):

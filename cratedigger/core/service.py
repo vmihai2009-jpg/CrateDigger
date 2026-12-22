@@ -33,6 +33,7 @@ DL_PROGRESS = {"Queued", "Getting status", "Transferring", "Paused", "Finished"}
 DL_TRANSIENT = {"Connection timeout", "Connection closed", "User logged off"}
 DL_RETRY_GRACE_S = 180
 DL_MAX_ATTEMPTS = 3
+DL_ACTIVE = ("queued_download", "downloading")  # candidate states: Nicotine+ is working on it
 
 TRACK_STATUSES = ["new", "queued", "searching", "review", "missing", "selected", "downloading",
                   "downloaded", "in_library", "failed"]
@@ -50,6 +51,19 @@ class Service:
         self.db = db
         self.settings = settings
         self.bridge = bridge or NicotineBridge()
+        self._synced_session = ""   # plugin session our unfinished downloads were last reported to
+        self._disk_index: tuple[float, dict] = (0.0, {})
+        self.repair_statuses()
+
+    def repair_statuses(self) -> int:
+        """A track with a library entry is in the library. (Before 0.4.6 every launch replayed old download events
+        and moved such tracks back to 'downloaded'.)"""
+        n = self.db.scalar("SELECT COUNT(*) FROM tracks WHERE status!='in_library' AND id IN "
+                           "(SELECT track_id FROM library)") or 0
+        if n:
+            self.db.exec("UPDATE tracks SET status='in_library' WHERE id IN (SELECT track_id FROM library)")
+            log.info("Repaired %d tracks that are in the library but were not shown as such", n)
+        return n
 
     # ================================================================ import
     def import_csv(self, path: str | Path, name: str | None = None) -> ImportResult:
@@ -131,7 +145,9 @@ class Service:
                          (tid, q, "nicotine", "sent", rid))
             self.bridge.search(q, window_s=self.settings.search_window_s, interval_s=self.settings.search_interval_s,
                                max_results=self.settings.max_results_per_track, request_id=rid)
-            self.db.exec("UPDATE tracks SET status='queued' WHERE id=?", (tid,))
+            # searching again must not hide that a file is on its way or already here
+            self.db.exec("UPDATE tracks SET status='queued' WHERE id=? AND status NOT IN ('downloading','downloaded')",
+                         (tid,))
             n += 1
         if n:
             log.info("Queued %d searches", n)
@@ -185,7 +201,13 @@ class Service:
     def process_bridge_events(self) -> set[int]:
         """Apply new plugin events to the DB. Returns ids of tracks that changed."""
         changed: set[int] = set()
-        for stream, ev in self.bridge.read_new():
+        first_read = not self.bridge.has_position
+        events = self.bridge.read_new()
+        if first_read:  # history from before 0.4.6: only the latest request of each candidate still matters
+            latest = {str(ev.get("id")).split("_")[0]: ev.get("id") for st, ev in events if st == "downloads"}
+            events = [(st, ev) for st, ev in events
+                      if st != "downloads" or latest.get(str(ev.get("id")).split("_")[0]) == ev.get("id")]
+        for stream, ev in events:
             try:
                 if stream == "downloads":
                     tid = self._download_event(ev)
@@ -195,6 +217,7 @@ class Service:
                     changed.add(tid)
             except Exception:
                 log.exception("failed to apply bridge event %s %s", stream, ev.get("ev"))
+        self.bridge.commit()
         return changed
 
     def _search_event(self, rid: str, ev: dict) -> int | None:
@@ -326,6 +349,7 @@ class Service:
         st = self.bridge.status()
         if not st.plugin_running:
             return
+        self.sync_downloads(st.session)
         if st.logged_in:
             self.retry_stale_downloads()
         grace = self.settings.search_window_s + 120
@@ -352,13 +376,48 @@ class Service:
             return
         if state == "selected":
             self.db.exec("UPDATE candidates SET state='new' WHERE track_id=? AND state='selected'", (c["track_id"],))
+        if state in ("rejected", "new"):  # the same file from other sharers gets the same verdict
+            same = [r["id"] for r in self._same_file(c)] if state == "rejected" else []
+            if c["state"] in DL_ACTIVE:
+                self._stop_transfer(c)
+            if state == "new" and c["local_path"] and Path(c["local_path"]).exists():
+                state = "downloaded" if c["source"] == "soulseek" else "new"
+            for x in [cid, *same]:
+                self.db.exec("UPDATE candidates SET state=? WHERE id=?", (state, x))
+            self._settle_track(c["track_id"])
+            return
         self.db.exec("UPDATE candidates SET state=? WHERE id=?", (state, cid))
         if state == "selected":
             self.db.exec("UPDATE tracks SET status='selected' WHERE id=? AND status NOT IN ('downloading','downloaded','in_library')",
                          (c["track_id"],))
-        elif state in ("new", "rejected"):
-            if not self.db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND state='selected'", (c["track_id"],)):
-                self.db.exec("UPDATE tracks SET status='review' WHERE id=? AND status='selected'", (c["track_id"],))
+
+    def _same_file(self, c) -> list:
+        """Untouched copies of this very file (same size and type) offered by other sharers."""
+        if c["source"] != "soulseek" or not c["size"]:
+            return []
+        return self.db.q("SELECT * FROM candidates WHERE track_id=? AND id!=? AND source='soulseek' AND size=? AND ext=? "
+                         "AND state IN ('new','selected')", (c["track_id"], c["id"], c["size"], c["ext"]))
+
+    def _settle_track(self, tid: int) -> None:
+        """Work out a track's status from what is really there, after a file or download was dropped."""
+        t = self.db.one("SELECT status FROM tracks WHERE id=?", (tid,))
+        if t is None or t["status"] in ("new", "queued", "searching"):
+            return
+        states = {r[0] for r in self.db.q("SELECT DISTINCT state FROM candidates WHERE track_id=?", (tid,))}
+        if self.db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (tid,)):
+            status = "in_library"
+        elif states & set(DL_ACTIVE) or "failed" in states:  # 'failed' is still waiting for its automatic retry
+            status = "downloading"
+        elif "downloaded" in states:
+            status = "downloaded"
+        elif "selected" in states:
+            status = "selected"
+        elif self.db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND score>=? AND state='new'",
+                            (tid, self.settings.min_match_score)):
+            status = "review"
+        else:
+            status = "missing"
+        self.db.exec("UPDATE tracks SET status=? WHERE id=?", (status, tid))
 
     def authorize(self, cid: int, basis: str, note: str = "") -> None:
         if basis not in AUTH_BASES:
@@ -389,9 +448,61 @@ class Service:
         rid = f"d{cid}_{uuid.uuid4().hex[:8]}"
         self.bridge.download(c["username"], c["path"], c["size"] or 0, attrs,
                              {"basis": auth["basis"], "note": auth["note"]}, request_id=rid)
-        self.db.exec("UPDATE candidates SET state='queued_download', dl_status='Sent to Nicotine+' WHERE id=?", (cid,))
-        self.db.exec("UPDATE tracks SET status='downloading' WHERE id=?", (c["track_id"],))
+        self.db.exec("UPDATE candidates SET state='queued_download', dl_status='Sent to Nicotine+', dl_request_id=?, "
+                     "dl_percent=NULL, dl_place=NULL, dl_failed_at=NULL, dl_hidden=0, dl_requested_at=? WHERE id=?",
+                     (rid, now(), cid))
+        self.db.exec("UPDATE tracks SET status='downloading' WHERE id=? AND status!='in_library'", (c["track_id"],))
         return rid
+
+    def sync_downloads(self, session: str) -> int:
+        """After Nicotine+ (or CrateDigger) restarted, ask the plugin about every unfinished download again. It answers
+        with the current status, 'finished', or 'gone' if the download is no longer in Nicotine+."""
+        if not session or session == self._synced_session:
+            return 0
+        self._synced_session = session
+        rows = self.db.q("SELECT * FROM candidates WHERE state IN ('queued_download','downloading','failed') "
+                         "AND source='soulseek'")
+        for c in rows:
+            rid = c["dl_request_id"]
+            if not rid:
+                rid = f"d{c['id']}_{uuid.uuid4().hex[:8]}"
+                self.db.exec("UPDATE candidates SET dl_request_id=? WHERE id=?", (rid, c["id"]))
+            self.bridge.watch_download(rid, c["username"], c["path"])
+        if rows:
+            log.info("Checking %d unfinished downloads with Nicotine+", len(rows))
+        return len(rows)
+
+    def _stop_transfer(self, c) -> None:
+        self.bridge.cancel_download(c["dl_request_id"] or f"d{c['id']}_none", c["username"], c["path"])
+
+    def _find_download(self, c) -> str | None:
+        """Look for a finished download in the watch folders by its file name and exact size."""
+        t, index = self._disk_index
+        if time.time() - t > 30:
+            index = {}
+            for folder in self.settings.watch_folders:
+                root = Path(folder).expanduser()
+                if folder.strip() and root.is_dir():
+                    for p in root.rglob("*"):
+                        if p.suffix.lower().lstrip(".") in AUDIO_EXTS and p.is_file():
+                            index.setdefault(p.stat().st_size, []).append(p)
+            self._disk_index = (time.time(), index)
+        stem = path_parts(c["path"])[1]
+        for p in index.get(c["size"], []):
+            if p.stem.startswith(stem) and p.suffix.lower().lstrip(".") == c["ext"]:
+                return str(p)
+        return None
+
+    def _download_finished(self, c, real_path: str | None) -> None:
+        path = real_path or self._find_download(c)
+        if not path:
+            self.db.exec("UPDATE candidates SET state='abandoned', dl_status='Finished, but the file is no longer in the "
+                         "downloads folder' WHERE id=?", (c["id"],))
+            self._settle_track(c["track_id"])
+            return
+        self.db.exec("UPDATE candidates SET state='downloaded', dl_status='Finished', dl_percent=100, local_path=? WHERE id=?",
+                     (path, c["id"]))
+        self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status!='in_library'", (c["track_id"],))
 
     def _download_event(self, ev: dict) -> int | None:
         rid = ev.get("id") or ""
@@ -405,12 +516,14 @@ class Service:
         if c is None:
             return None
         kind = ev.get("ev")
+        if c["dl_request_id"] and c["dl_request_id"] != rid:
+            return None  # an older request for this file
+        if c["state"] not in ("authorized", "failed", *DL_ACTIVE) and not (c["state"] == "abandoned" and kind == "finished"):
+            return None  # settled already: finished, rejected, cancelled or replaced by another sharer
         if kind == "queued":
             self.db.exec("UPDATE candidates SET state='queued_download', dl_status='Queued in Nicotine+' WHERE id=?", (cid,))
         elif kind == "status":
             status = ev.get("status") or ""
-            if c["state"] == "abandoned":
-                return c["track_id"]  # replaced by a retry; ignore late updates
             if status not in DL_PROGRESS:
                 if c["state"] != "failed":
                     self.db.exec("UPDATE candidates SET state='failed', dl_status=?, dl_failed_at=? WHERE id=?",
@@ -419,12 +532,16 @@ class Service:
                     self.retry_download(cid)  # permanent (e.g. 'File not shared.'): switch sharer now
             else:
                 state = "downloading" if status == "Transferring" else "queued_download"
-                self.db.exec("UPDATE candidates SET state=?, dl_status=?, dl_percent=?, dl_failed_at=NULL WHERE id=?",
-                             (state, status, ev.get("percent"), cid))
+                self.db.exec("UPDATE candidates SET state=?, dl_status=?, dl_percent=?, dl_place=?, dl_failed_at=NULL "
+                             "WHERE id=?", (state, status, ev.get("percent"), ev.get("place"), cid))
         elif kind == "finished":
-            self.db.exec("UPDATE candidates SET state='downloaded', dl_status='Finished', dl_percent=100, local_path=? WHERE id=?",
-                         (ev.get("real_path"), cid))
-            self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=?", (c["track_id"],))
+            self._download_finished(c, ev.get("real_path"))
+        elif kind == "gone":  # not in Nicotine+ any more: it may have finished while we were not looking
+            if self._find_download(c):
+                self._download_finished(c, None)
+            else:
+                self.db.exec("UPDATE candidates SET state='cancelled', dl_status='Removed in Nicotine+' WHERE id=?", (cid,))
+                self._settle_track(c["track_id"])
         elif kind in ("failed", "rejected"):
             self.db.exec("UPDATE candidates SET state='failed', dl_status=?, dl_failed_at=? WHERE id=?",
                          (ev.get("error"), time.time(), cid))
@@ -441,13 +558,14 @@ class Service:
         attempts = self.db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND state IN ('failed','abandoned')",
                                   (tid,))
         nxt = None
-        if auth is not None and attempts < DL_MAX_ATTEMPTS:
+        in_library = self.db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (tid,))
+        if auth is not None and attempts < DL_MAX_ATTEMPTS and not in_library:
             bad_users = {r[0] for r in self.db.q(
                 "SELECT username FROM candidates WHERE track_id=? AND state IN ('failed','abandoned')", (tid,))}
             nxt = self.best_download_candidate(tid, exclude_users=bad_users)
         self.db.exec("UPDATE candidates SET state='abandoned' WHERE id=?", (cid,))
         if nxt is None:
-            self.db.exec("UPDATE tracks SET status='review' WHERE id=? AND status='downloading'", (tid,))
+            self._settle_track(tid)
             log.info("Download for track %s failed (%s); no other sharer to try after %d attempts",
                      tid, c["dl_status"], attempts)
             return None
@@ -550,6 +668,8 @@ class Service:
         c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
         if c is None or not c["local_path"]:
             raise ValueError("candidate has no local file yet")
+        if not Path(c["local_path"]).exists():
+            raise ValueError(f"the file is no longer on disk: {c['local_path']}")
         t = self.db.one("SELECT * FROM tracks WHERE id=?", (c["track_id"],))
         expected = (t["duration_ms"] or 0) / 1000 or None
         # Security first: a file that fails the structural checks is never parsed further.
@@ -586,7 +706,7 @@ class Service:
                      "sample_rate=COALESCE(?, sample_rate), bit_depth=COALESCE(?, bit_depth) WHERE id=?",
                      (m.score, a.duration_s, a.bitrate, a.sample_rate, a.bit_depth, cid))
         if t["status"] not in ("in_library",):
-            self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=?", (t["id"],))
+            self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status!='in_library'", (t["id"],))
         self._auto_approve_file(lid, sec.status, a.verdict, m.score)
         return lid
 
@@ -766,9 +886,11 @@ class Service:
     # ================================================================ bulk download
     def best_download_candidate(self, track_id: int, min_score: int = 85, exclude_users: set | None = None):
         """Best Soulseek candidate to fetch for a track: high match, no security/version problems, best quality."""
-        rows = self.db.q("""SELECT * FROM candidates WHERE track_id=? AND source='soulseek' AND dup_of IS NULL
+        # The same file from another sharer (dup_of) counts too: it is the best replacement when the first one fails.
+        rows = self.db.q("""SELECT * FROM candidates WHERE track_id=? AND source='soulseek'
                             AND state IN ('new','selected') AND score>=? ORDER BY (state='selected') DESC,
-                            score DESC, quality_tier ASC, free_slot DESC, queue_len ASC, upload_speed DESC""",
+                            score DESC, quality_tier ASC, (dup_of IS NULL) DESC, free_slot DESC, queue_len ASC,
+                            upload_speed DESC""",
                          (track_id, min_score))
         # Prefer regular sharers over accounts named after websites (promo/repost bots), at equal eligibility.
         rows = sorted(rows, key=lambda r: bool(_WEBSITE_USER.search(r["username"] or "")))
@@ -781,11 +903,30 @@ class Service:
             return r
         return None
 
+    def download_plan(self, track_ids: list[int]) -> tuple[list[tuple], dict[str, int]]:
+        """Which file would be downloaded for each track: [(track id, candidate)], and how many are left out by reason."""
+        plan, out = [], {}
+
+        def skip(reason):
+            out[reason] = out.get(reason, 0) + 1
+        for tid in dict.fromkeys(track_ids):
+            status = self.db.scalar("SELECT status FROM tracks WHERE id=?", (tid,))
+            if status in ("downloading", "downloaded", "in_library"):
+                skip({"downloading": "already downloading", "downloaded": "downloaded, waiting for your approval",
+                      "in_library": "already in the library"}[status])
+            elif (c := self.best_download_candidate(tid)) is not None:
+                plan.append((tid, c))
+            elif self.db.scalar("SELECT COUNT(*) FROM searches WHERE track_id=?", (tid,)):
+                skip("without a safe match of 85 or more (pick a copy by hand)")
+            else:
+                skip("not searched yet")
+        return plan, out
+
     def bulk_authorize_download(self, track_ids: list[int], basis: str, note: str = "") -> dict:
         """Record one authorisation for the best candidate of each track and queue the downloads."""
         update_signatures_if_new_day()
         done, skipped = [], []
-        for tid in track_ids:
+        for tid in dict.fromkeys(track_ids):
             t = self.db.one("SELECT status FROM tracks WHERE id=?", (tid,))
             if t is None or t["status"] in ("in_library", "downloading", "downloaded"):
                 skipped.append(tid)
@@ -803,7 +944,9 @@ class Service:
         sql = "SELECT * FROM candidates WHERE track_id=?"
         params: list = [track_id]
         if not include_hidden:
-            sql += " AND (score>=? OR state!='new') AND dup_of IS NULL"
+            # a duplicate stays hidden behind its main copy, unless that one failed or was turned down
+            sql += (" AND (score>=? OR state!='new') AND (dup_of IS NULL OR state!='new' OR dup_of IN (SELECT id FROM "
+                    "candidates p WHERE p.state IN ('abandoned','failed','rejected','cancelled')))")
             params.append(self.settings.min_match_score)
         sql += " ORDER BY (state='selected') DESC, score DESC, quality_tier ASC, free_slot DESC, queue_len ASC"
         return self.db.q(sql, params)

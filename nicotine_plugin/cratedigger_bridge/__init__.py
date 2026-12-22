@@ -10,6 +10,8 @@
 #   * receive the raw search responses (path, size, reported attributes)
 #   * queue a download only when CrateDigger sends an explicit, user-authorised
 #     download request, and report transfer status back
+#   * cancel a download CrateDigger queued, and pick up its status again after
+#     Nicotine+ was restarted ("watch")
 #
 # Channel: ~/Library/Application Support/CrateDigger/bridge/
 #   requests/<id>.json          CrateDigger -> plugin (one JSON object per file)
@@ -31,12 +33,13 @@ import urllib.request
 from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
 
-PLUGIN_VERSION = "0.2.0"
+PLUGIN_VERSION = "0.3.0"
 BRIDGE_DIR = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "CrateDigger", "bridge")
 REQ_DIR = os.path.join(BRIDGE_DIR, "requests")
 RES_DIR = os.path.join(BRIDGE_DIR, "results")
 MIN_INTERVAL = 3.0          # hard floor between searches, whatever CrateDigger asks for
 MAX_ACTIVE_SEARCHES = 4     # searches collecting results at the same time
+GONE_AFTER_POLLS = 3        # a watched download missing from Nicotine+ this many polls in a row was cleared there
 
 # ---------------------------------------------------------------------------------------------------------------
 # Network kill switch. Soulseek traffic (sharing/uploads, searches, downloads) is allowed ONLY when:
@@ -122,6 +125,8 @@ class Plugin(BasePlugin):
         self.active = {}            # token -> {"req":..., "started":..., "count":...}
         self.files_attrs = {}       # (user, path) -> original attrs object, for downloads
         self.downloads = {}         # (user, path) -> {"id":..., "status":...}
+        self.pending_downloads = []  # requests that arrived while the network was blocked
+        self.session = f"{time.time():.3f}"  # changes when the plugin restarts, so CrateDigger re-sends "watch"
         self.last_search = 0.0
         self.timer_id = None
         self.handlers = []
@@ -273,7 +278,7 @@ class Plugin(BasePlugin):
         self._write_json(os.path.join(BRIDGE_DIR, "heartbeat.json"), {
             "ts": now, "plugin_version": PLUGIN_VERSION, "state": "running",
             "logged_in": self._logged_in(), "pending": len(self.pending), "active": len(self.active),
-            "network_ok": self.net_ok, "network_reason": self.net_reason,
+            "session": self.session, "network_ok": self.net_ok, "network_reason": self.net_reason,
             "downloads": len(self.downloads),
         })
 
@@ -285,6 +290,9 @@ class Plugin(BasePlugin):
                 self._heartbeat()
                 return  # requests stay queued until the network is allowed again
             self._read_requests()
+            waiting, self.pending_downloads = self.pending_downloads, []
+            for req in waiting:
+                self._download(req)
             self._start_searches()
             self._finish_searches()
             self._poll_downloads()
@@ -314,6 +322,10 @@ class Plugin(BasePlugin):
                 self.pending.append(req)
             elif kind == "download":
                 self._download(req)
+            elif kind == "watch":
+                self.downloads[(req.get("username"), req.get("path"))] = {"id": req.get("id")}
+            elif kind == "cancel_download":
+                self._cancel_download(req)
             elif kind == "cancel":
                 self.pending = [r for r in self.pending if r.get("id") != req.get("target")]
                 for tok, st in list(self.active.items()):
@@ -389,7 +401,7 @@ class Plugin(BasePlugin):
     def _download(self, req):
         user, vpath = req.get("username"), req.get("path")
         if not self.net_ok:
-            self.pending_downloads = getattr(self, "pending_downloads", []) + [req]
+            self.pending_downloads.append(req)
             return
         rid = req.get("id")
         if not req.get("authorization"):
@@ -403,12 +415,32 @@ class Plugin(BasePlugin):
         except Exception as e:
             self._append("downloads.jsonl", {"ev": "failed", "id": rid, "user": user, "path": vpath, "error": str(e)})
             return
-        self.downloads[(user, vpath)] = {"id": rid, "status": None}
+        self.downloads[(user, vpath)] = {"id": rid}
         self._append("downloads.jsonl", {"ev": "queued", "id": rid, "user": user, "path": vpath})
 
-    def _poll_downloads(self):
-        if not self.downloads:
+    def _cancel_download(self, req):
+        """Take a download CrateDigger queued off Nicotine+'s list. A file that already finished stays on disk."""
+        key = (req.get("username"), req.get("path"))
+        self.downloads.pop(key, None)
+        self.pending_downloads = [r for r in self.pending_downloads if (r.get("username"), r.get("path")) != key]
+        t = self._transfer_index().get(key)
+        if t is None or str(t.status) == "Finished":
             return
+        try:
+            self.core.downloads.clear_downloads([t])
+        except Exception as e:
+            self.log("CrateDigger bridge: could not cancel a download: %s", (e,))
+
+    def _finished_path(self, transfer):
+        """Where Nicotine+ put a finished download, or None if the file is not there."""
+        try:
+            path, exists = self.core.downloads.get_complete_download_file_path(
+                transfer.username, transfer.virtual_path, transfer.size, transfer.folder_path)
+            return path if exists else None
+        except Exception:
+            return None
+
+    def _transfer_index(self):
         transfers = getattr(self.core.downloads, "transfers", {}) or {}
         values = transfers.values() if hasattr(transfers, "values") else transfers
         index = {}
@@ -417,18 +449,38 @@ class Plugin(BasePlugin):
                 index[(t.username, t.virtual_path)] = t
             except AttributeError:
                 continue
+        return index
+
+    def _poll_downloads(self):
+        if not self.downloads:
+            return
+        index = self._transfer_index()
         for key, st in list(self.downloads.items()):
             t = index.get(key)
             if t is None:
+                st["missing"] = st.get("missing", 0) + 1
+                if st["missing"] >= GONE_AFTER_POLLS:
+                    del self.downloads[key]
+                    self._append("downloads.jsonl", {"ev": "gone", "id": st["id"], "user": key[0], "path": key[1]})
                 continue
+            st["missing"] = 0
             status = str(t.status)
+            if status == "Finished":
+                # No finished notification reached us: it completed while the plugin was not running, or Nicotine+
+                # found the file already on disk.
+                del self.downloads[key]
+                self._append("downloads.jsonl", {"ev": "finished", "id": st["id"], "user": key[0], "path": key[1],
+                                                 "real_path": self._finished_path(t)})
+                continue
             size = int(t.size or 0)
             done = int(getattr(t, "current_byte_offset", 0) or 0)
             pct = int(done * 100 / size) if size else 0
-            if status != st["status"] or (status == "Transferring" and pct != st.get("pct")):
-                st["status"], st["pct"] = status, pct
+            place = int(getattr(t, "queue_position", 0) or 0)
+            if (status, pct if status == "Transferring" else 0, place) != st.get("sent"):
+                st["sent"] = (status, pct if status == "Transferring" else 0, place)
                 self._append("downloads.jsonl", {"ev": "status", "id": st["id"], "user": key[0], "path": key[1],
-                                                 "status": status, "percent": pct})
+                                                 "status": status, "percent": pct,
+                                                 "place": place})
 
     def download_finished_notification(self, user, virtual_path, real_path):
         st = self.downloads.pop((user, virtual_path), None)

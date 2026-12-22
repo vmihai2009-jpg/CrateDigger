@@ -15,7 +15,7 @@ from ..core.library import LibraryError
 from ..core.service import AUTH_BASES
 from ..core.text import path_parts
 from . import theme
-from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path, reveal_in_finder, run_bg,
+from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, set_rows_keep, make_table, needs_fresh_av, open_path, reveal_in_finder, run_bg,
                      score_color, selected_rows)
 from .playlist import track_rows
 
@@ -122,7 +122,7 @@ class AuthorizeDialog(QDialog):
 class BulkAuthorizeDialog(QDialog):
     """One authorisation, recorded per file, for several downloads."""
 
-    def __init__(self, svc, plan, parent=None):
+    def __init__(self, svc, plan, parent=None, left_out: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Authorise downloads")
         self.setMinimumWidth(640)
@@ -136,6 +136,7 @@ class BulkAuthorizeDialog(QDialog):
         more = f"<br>…and {len(plan) - 40} more" if len(plan) > 40 else ""
         info = QLabel(
             f"<b>{len(plan)} downloads</b> (best match per track)<table>{''.join(items)}</table>{more}<br>"
+            + (f"<b>Left out:</b><br>{html.escape(left_out).replace(chr(10), '<br>')}<br><br>" if left_out else "") +
             "Discovery and download are separate steps. Record <b>why you are permitted</b> to obtain these "
             "recordings. The basis is stored with every file.")
         info.setWordWrap(True)
@@ -168,6 +169,7 @@ class ResultsPage(QWidget):
         super().__init__(parent)
         self.svc = svc
         self.track_id: int | None = None
+        self._shown_track: int | None = None
         self.workers = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 12)
@@ -250,7 +252,7 @@ class ResultsPage(QWidget):
             rows = [r for r in rows if r["status"] in ATTENTION]
         elif scope == "in_library":
             rows = [r for r in rows if r["status"] == "in_library"]
-        self.tmodel.set_rows(rows)
+        set_rows_keep(self.tview, self.tproxy, rows)
         self._reselect_track()
         self.load_candidates()
 
@@ -279,7 +281,6 @@ class ResultsPage(QWidget):
             self.load_candidates()
 
     def load_candidates(self):
-        sel = {r["id"] for r in selected_rows(self.cview, self.cproxy)}
         if self.track_id is None:
             self.cmodel.set_rows([])
             return
@@ -296,12 +297,10 @@ class ResultsPage(QWidget):
             f"{html.escape(t['album'] or '')} · {fmt_dur((t['duration_ms'] or 0) / 1000)} · ISRC {t['isrc'] or '—'} · "
             f"{t['tempo'] or 0:.0f} BPM · {html.escape(t['label'] or '')} · folder: {html.escape(t['genre_folder'] or '')}"
             f"<br>Searches: {srch}" + (f" · {hidden} hidden (low score / duplicates)" if hidden > 0 else "") + "</span>")
-        self.cmodel.set_rows(rows)
-        self.cview.sortByColumn(-1, Qt.AscendingOrder)
-        if sel:
-            for i, r in enumerate(rows):
-                if r["id"] in sel:
-                    self.cview.selectRow(self.cproxy.mapFromSource(self.cmodel.index(i, 0)).row())
+        if self.track_id != self._shown_track:  # another track: best match first again
+            self._shown_track = self.track_id
+            self.cview.sortByColumn(-1, Qt.AscendingOrder)
+        set_rows_keep(self.cview, self.cproxy, rows)
         self._cand_changed()
 
     def _cand(self):
