@@ -12,11 +12,6 @@ WARN = "#F2B33D"
 BAD = "#F2553D"
 INFO = "#4DB3F2"
 
-STATUS_COLORS = {
-    "new": MUTED, "queued": INFO, "searching": INFO, "review": WARN, "missing": BAD, "failed": BAD,
-    "selected": "#C99BF2", "downloading": INFO, "downloaded": "#C99BF2", "in_library": OK,
-}
-
 QSS = f"""
 * {{ font-family: ".AppleSystemUIFont", "Helvetica Neue"; font-size: 12px; color: {TEXT}; }}
 QMainWindow, QWidget#central, QStackedWidget > QWidget {{ background: {BG}; }}
@@ -46,6 +41,7 @@ QPushButton#primary {{ background: {ACCENT}; color: #101208; border: none; font-
 QPushButton#primary:hover {{ background: #C8FF5A; }}
 QPushButton#primary:disabled {{ background: #3A4520; color: #6B7550; }}
 QPushButton#danger {{ color: {BAD}; }}
+QPushButton:checked {{ background: #2F3A1C; border-color: {ACCENT_DIM}; color: {ACCENT}; }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
     background: {BG2}; border: 1px solid {LINE}; border-radius: 4px; padding: 4px 6px;
     selection-background-color: {ACCENT_DIM}; }}

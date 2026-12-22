@@ -12,8 +12,11 @@ import logging
 import os
 import shutil
 import subprocess
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
+from .config import library_roots
 from .db import Database
 from .text import camelot, clean_filename, key_name, norm, split_artists
 
@@ -22,6 +25,10 @@ log = logging.getLogger(__name__)
 
 class LibraryError(Exception):
     pass
+
+
+class DuplicateError(LibraryError):
+    """The track is in the library already."""
 
 
 class SecurityBlocked(LibraryError):
@@ -59,7 +66,14 @@ def safe_copy(src: Path, dst: Path) -> Path:
         shutil.copy2(src, tmp)
     try:
         # os.link fails if dst appeared meanwhile, which guarantees no overwrite
-        os.link(tmp, dst)
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            raise
+        except OSError:  # USB sticks (exFAT, FAT32) have no hard links
+            if dst.exists():
+                raise FileExistsError(dst)
+            os.rename(tmp, dst)
     finally:
         tmp.unlink(missing_ok=True)
     return dst
@@ -140,6 +154,16 @@ def write_tags(path: Path, meta: dict) -> None:
 
 
 # --------------------------------------------------------------------------- approve
+def _scanned_recently(lf, src: Path) -> bool:
+    """The analysis found this exact content clean, less than a day ago and with the current virus definitions."""
+    from .audio_analysis import sha1_file
+    from .security import definitions_changed_at
+    if lf["av_status"] != "clean" or not lf["sha1"] or not lf["analyzed_at"]:
+        return False
+    at = datetime.strptime(lf["analyzed_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    return time.time() - at < 86400 and at > definitions_changed_at() and sha1_file(src) == lf["sha1"]
+
+
 def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | None = None,
             allow_duplicate: bool = False) -> int:
     lf = db.one("SELECT * FROM local_files WHERE id=?", (local_file_id,))
@@ -148,10 +172,11 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
     src = Path(lf["path"])
     if not src.exists():
         raise LibraryError(f"source file no longer exists: {src}")
-    # Mandatory virus/malware gate: re-scan now (the file may have changed since analysis).
-    from .db import dumps
-    from .security import scan_file
-    sec = scan_file(src)
+    # Mandatory virus/malware gate: scan again, unless this very content was scanned clean today already.
+    from .db import dumps, loads
+    from .security import ScanResult, scan_file
+    sec = ScanResult("clean", engine=(loads(lf["av_detail"], {}) or {}).get("engine") or "") \
+        if _scanned_recently(lf, src) else scan_file(src)
     db.exec("UPDATE local_files SET av_status=?, av_detail=? WHERE id=?",
             (sec.status, dumps({"threats": sec.threats, "notes": sec.notes, "engine": sec.engine}), lf["id"]))
     if sec.status != "clean":
@@ -163,7 +188,7 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
     dups = find_duplicates_for(db, sha1=lf["sha1"], isrc=tr["isrc"], track_id=tr["id"],
                                artist=tr["artists"], title=tr["title"])
     if dups and not allow_duplicate:
-        raise LibraryError("already in library: " + "; ".join(d["library_path"] for d in dups))
+        raise DuplicateError("already in library: " + "; ".join(d["library_path"] for d in dups))
 
     root = Path(settings.library_root).expanduser()
     folder = genre_folder or tr["genre_folder"] or "Unsorted"
@@ -251,8 +276,17 @@ def duplicate_groups(db: Database) -> dict[int, int]:
     return out
 
 
+def _root_of(settings, path: Path) -> Path | None:
+    """The library folder this file is in (the current one, or one used before), else None."""
+    p = path.resolve()
+    return next((r for r in library_roots(settings) if p.is_relative_to(r)), None)
+
+
 def update_entry(db: Database, settings, library_id: int, changes: dict) -> None:
-    """Edit metadata (and optionally genre folder) of a library entry; re-tags and moves the library copy."""
+    """Edit metadata (and optionally genre folder) of a library entry; re-tags and moves the library copy.
+
+    Once rekordbox knows the file, a new artist or title only changes the tags: rekordbox finds files by their path,
+    so renaming would lose its cues. Choosing another folder always moves the file."""
     row = db.one("SELECT * FROM library WHERE id=?", (library_id,))
     if row is None:
         raise LibraryError("library entry not found")
@@ -263,38 +297,52 @@ def update_entry(db: Database, settings, library_id: int, changes: dict) -> None
     new = dict(row)
     new.update(changes)
     path = Path(row["library_path"])
-    root = Path(settings.library_root).expanduser()
-    if not str(path.resolve()).startswith(str(root.resolve())):
+    root = _root_of(settings, path)
+    if root is None:
         raise LibraryError("refusing to modify a file outside the CrateDigger library")
-    if any(k in changes for k in ("artist", "title", "genre_folder")):
+    renamed = any(k in changes and changes[k] != row[k] for k in ("artist", "title"))
+    if changes.get("genre_folder", row["genre_folder"]) != row["genre_folder"] or (renamed and not row["exported_at"]):
         dst = target_path(root, new["genre_folder"], new["artist"], new["title"], path.suffix, settings.filename_pattern)
+        if row["exported_at"]:
+            dst = dst.with_name(path.name)
         if dst != path:
             dst = _unique(dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
             os.rename(path, dst)  # our own copy, inside the library
             path = dst
             new["library_path"] = str(dst)
-    write_tags(path, {"artist": new["artist"], "title": new["title"], "album": new["album"], "genre": new["genre"],
-                      "bpm": new["bpm"], "key": new["musical_key"], "isrc": new["isrc"], "label": new["label"],
-                      "year": new["year"]})
+    copies = [Path(r["path"]) for r in db.q("SELECT path FROM exported_files WHERE library_id=?", (library_id,))]
+    for p in [path, *(c for c in copies if c.exists())]:  # rekordbox may be using a copy made before 0.4.9
+        write_tags(p, {"artist": new["artist"], "title": new["title"], "album": new["album"], "genre": new["genre"],
+                       "bpm": new["bpm"], "key": new["musical_key"], "isrc": new["isrc"], "label": new["label"],
+                       "year": new["year"]})
     cols = list(changes) + (["library_path"] if new["library_path"] != row["library_path"] else [])
     db.exec(f"UPDATE library SET {', '.join(c + '=?' for c in cols)}, tags_written=1 WHERE id=?",
             [new[c] for c in cols] + [library_id])
 
 
-def remove_entry(db: Database, settings, library_id: int, delete_copy: bool = False) -> None:
+def move_to_trash(path: Path) -> None:
+    from PySide6.QtCore import QFile
+    f = QFile(str(path))
+    if not f.moveToTrash():
+        raise LibraryError(f"could not move {path.name} to the Trash: {f.errorString()}")
+
+
+def remove_entry(db: Database, settings, library_id: int, copy: str = "keep") -> None:
+    """Take a song out of the library. copy: what happens to the library's file: "keep", "trash" or "delete"."""
     row = db.one("SELECT * FROM library WHERE id=?", (library_id,))
     if row is None:
         return
-    if delete_copy:
-        p = Path(row["library_path"])
-        root = Path(settings.library_root).expanduser().resolve()
-        if str(p.resolve()).startswith(str(root)) and p.exists():
-            p.unlink()  # only ever our own library copy
+    p = Path(row["library_path"])
+    if copy != "keep" and p.exists() and _root_of(settings, p):  # only ever our own library copy
+        if copy == "trash":
+            move_to_trash(p)
+        else:
+            p.unlink()
     db.exec("DELETE FROM library WHERE id=?", (library_id,))
-    if row["track_id"]:
+    if row["track_id"] and not db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (row["track_id"],)):
         db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status='in_library'", (row["track_id"],))
 
 
 __all__ = ["approve", "update_entry", "remove_entry", "duplicate_groups", "find_duplicates_for", "write_tags",
-           "LibraryError", "camelot"]
+           "LibraryError", "DuplicateError", "camelot"]

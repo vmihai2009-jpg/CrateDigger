@@ -2,16 +2,14 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import (QCheckBox, QLabel, QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton,
-                               QSplitter, QVBoxLayout, QWidget)
+from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from ..core import library as lib
 from ..core import rekordbox
-from ..core.db import loads
 from . import theme
-from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path,
-                     reveal_in_finder, run_bg, score_color, selected_rows)
+from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, is_editing, make_table, open_path, reveal_in_finder,
+                     selected_rows, set_rows_keep)
 
 LIB_COLS = [
     Col("Dup", "dup", fmt=lambda r: f"#{r['dup']}" if r.get("dup") else "", color=lambda r: theme.WARN, width=40,
@@ -37,36 +35,54 @@ LIB_COLS = [
         color=lambda r: None if r.get("exists") else theme.BAD, width=300),
 ]
 
-PENDING_COLS = [
-    Col("Status", "state", fmt=lambda r: "Downloaded" if r["state"] == "downloaded" else "Found on disk", width=100),
-    Col("Check", "verdict", fmt=lambda r: _check(r), color=lambda r: _check_color(r), width=120,
-        tip=lambda r: "\n".join(loads(r.get("lf_flags"), []) or []) or None),
-    Col("Match", "score", fmt=lambda r: str(r["score"]) if r["score"] is not None else "",
-        color=lambda r: score_color(r["score"]), sort=lambda r: r["score"] or 0, width=50, align="right"),
-    Col("Playlist", "playlists", width=140),
-    Col("Artist", "artists", fmt=lambda r: lib.display_artist(r["artists"] or ""), width=170),
-    Col("Title", "title", width=220),
-    Col("Format", "ext", width=56),
-    Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=66, align="right"),
-    Col("File", "local_path", fmt=lambda r: Path(r["local_path"]).name, tip=lambda r: r["local_path"],
-        color=lambda r: None if r.get("exists") else theme.BAD, width=300),
-]
+def folder_names(svc) -> list[str]:
+    """Library folders to choose from: those with a genre rule, and any others in use."""
+    names = [r[0] for r in svc.settings.genre_rules]
+    used = [r[0] for r in svc.db.q("SELECT DISTINCT genre_folder FROM library ORDER BY 1") if r[0]]
+    return list(dict.fromkeys([*names, *used, "Unsorted"]))
 
 
-def _check(r) -> str:
-    if r["lf_id"] is None:
-        return "not checked yet"
-    if r["av_status"] != "clean":
-        return f"security: {r['av_status']}"
-    return {"ok": "OK", "warn": "quality warnings", "bad": "bad quality"}.get(r["verdict"], r["verdict"] or "")
+def confirm_move(parent, svc, library_ids: list[int]) -> bool:
+    """Rekordbox finds songs by where the file is, so ask before moving files it knows."""
+    known = rekordbox.files_rekordbox_knows(svc.db, library_ids)
+    return not known or QMessageBox.question(
+        parent, "Rekordbox uses these files",
+        f"{len(known)} of these songs {'was' if len(known) == 1 else 'were'} sent to rekordbox. Moving the file means "
+        "that rekordbox shows the old entry as missing (use its Relocate command, or import the song again).\n\n"
+        "Move anyway?") == QMessageBox.Yes
 
 
-def _check_color(r):
-    if r["lf_id"] is None:
-        return None
-    if r["av_status"] != "clean" or r["verdict"] == "bad":
-        return theme.BAD
-    return theme.OK if r["verdict"] == "ok" else theme.WARN
+def send_to_rekordbox(parent, svc) -> None:
+    """Write the one rekordbox file. The steps in rekordbox are explained the first time only."""
+    first = not rekordbox.exported_before(svc.settings)
+    try:
+        res = svc.export_rekordbox()
+    except Exception as e:
+        QMessageBox.critical(parent, "Export failed", str(e))
+        return
+    if not res["tracks"]:
+        QMessageBox.information(parent, "Nothing to send yet", "Your library is empty. Approve songs on the Review "
+                                "page first.")
+        return
+    where = " → ".join(["rekordbox xml", *svc.settings.rekordbox_folder_path])
+    msg = f"{res['tracks']} songs in {res['playlists']} playlists are ready for rekordbox, under {where}.\n\n"
+    steps = ("One-time setup in rekordbox:\n"
+             "1. Preferences → View → Layout: tick “rekordbox xml”.\n"
+             "2. Preferences → Advanced → Database → rekordbox xml → Imported Library: choose the file that opens in "
+             "Finder now.\n\n")
+    msg += steps if first else ""
+    msg += ("In rekordbox, click the refresh arrow next to “rekordbox xml”, then right-click a playlist → Import "
+            "Playlist. CrateDigger keeps this file up to date from now on.")
+    if res["missing_files"]:
+        msg += f"\n\n{res['missing_files']} songs were left out because their file is missing."
+    box = QMessageBox(QMessageBox.Information, "Send to rekordbox", msg, QMessageBox.Ok, parent)
+    show = None if first else box.addButton("Show setup steps", QMessageBox.HelpRole)
+    box.exec()
+    if show is not None and box.clickedButton() is show:
+        QMessageBox.information(parent, "Rekordbox setup", steps.strip() + "\n\nThe file is:\n" + res["xml"])
+        first = True
+    if first:
+        reveal_in_finder(res["xml"])
 
 
 class LibraryPage(QWidget):
@@ -75,7 +91,6 @@ class LibraryPage(QWidget):
     def __init__(self, svc, parent=None):
         super().__init__(parent)
         self.svc = svc
-        self.workers = []
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 12)
         lay.setSpacing(8)
@@ -85,11 +100,7 @@ class LibraryPage(QWidget):
         self.root_label.setObjectName("muted")
         lay.addWidget(hbox(title, self.root_label, None))
 
-        self.scan_btn = QPushButton("Scan folders for matches")
-        self.scan_btn.setToolTip("Read-only scan of your watch folders (e.g. Nicotine+ downloads) for files that match "
-                                 "playlist tracks. Matches appear in Search results as LOCAL candidates.")
-        self.scan_btn.clicked.connect(lambda: self.scan())
-        export = QPushButton("Export for Rekordbox")
+        export = QPushButton("Send to Rekordbox")
         export.setObjectName("primary")
         export.clicked.connect(self.export)
         openf = QPushButton("Open library folder")
@@ -101,15 +112,9 @@ class LibraryPage(QWidget):
         self.text.textChanged.connect(self.apply_filter)
         self.count = QLabel()
         self.count.setObjectName("muted")
-        self.progress = QProgressBar()
-        self.progress.setFixedWidth(160)
-        self.progress.setVisible(False)
-        self.progress_label = QLabel()
-        self.progress_label.setObjectName("muted")
-        lay.addWidget(hbox(export, self.scan_btn, openf, self.progress, self.progress_label, None, self.only_dups,
-                           self.text, self.count))
-        hint = QLabel("Double-click a cell to edit metadata — changes are written to the library copy only "
-                      "(and the file is moved if artist/title/folder change). Originals are never modified.")
+        lay.addWidget(hbox(export, openf, None, self.only_dups, self.text, self.count))
+        hint = QLabel("Double-click a cell to edit it. The change is written into the library file; a file that was "
+                      "sent to rekordbox keeps its name, so rekordbox still finds it. Originals are never changed.")
         hint.setObjectName("muted")
         lay.addWidget(hint)
 
@@ -118,58 +123,10 @@ class LibraryPage(QWidget):
         self.view, self.proxy = make_table(self.model)
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.menu)
-        self.empty = QLabel()
+        self.empty = QLabel("Your library is empty. Songs arrive here when you approve them on the Review page.")
         self.empty.setObjectName("muted")
-        self.empty.setWordWrap(True)
-        top = QWidget()
-        tl = QVBoxLayout(top)
-        tl.setContentsMargins(0, 0, 0, 0)
-        tl.addWidget(self.empty)
-        tl.addWidget(self.view, 1)
-
-        # Files that are on disk (downloaded, or found by "Scan folders") but not approved into the library yet.
-        self.pending_title = QLabel()
-        self.pending_title.setObjectName("h2")
-        self.approve_btn = QPushButton("Approve selected → library")
-        self.approve_btn.setObjectName("primary")
-        self.approve_btn.setToolTip("Copy the files you selected into the library, even if they have quality "
-                                    "warnings or a low match score (you chose them). Each file is still "
-                                    "virus-scanned first, and infected files are never added.")
-        self.approve_btn.clicked.connect(lambda: self.approve_pending(False))
-        self.approve_all_btn = QPushButton("Approve all that pass")
-        self.approve_all_btn.setToolTip("Virus-scan and quality-check every waiting file, then copy the ones that "
-                                        "pass (clean, no quality warnings, match score 85+) into the library. "
-                                        "The rest stay here: select them and press “Approve selected” to add "
-                                        "them anyway.")
-        self.approve_all_btn.clicked.connect(lambda: self.approve_pending(True))
-        self.pending_progress = QProgressBar()
-        self.pending_progress.setFixedWidth(160)
-        self.pending_progress.setVisible(False)
-        self.pending_label = QLabel()
-        self.pending_label.setObjectName("muted")
-        self.pending_model = DictTableModel(PENDING_COLS)
-        self.pending_view, self.pending_proxy = make_table(self.pending_model)
-        self.pending_view.setEditTriggers(self.pending_view.EditTrigger.NoEditTriggers)
-        self.pending_view.setContextMenuPolicy(Qt.CustomContextMenu)
-        self.pending_view.customContextMenuRequested.connect(self.pending_menu)
-        bottom = QWidget()
-        bl = QVBoxLayout(bottom)
-        bl.setContentsMargins(0, 6, 0, 0)
-        bl.addWidget(hbox(self.pending_title, None, self.pending_progress, self.pending_label, self.approve_btn,
-                          self.approve_all_btn))
-        hint2 = QLabel("These files are on your Mac but not in the library yet. Approving checks each file and "
-                       "copies it into the library folder; the original is never changed.")
-        hint2.setObjectName("muted")
-        hint2.setWordWrap(True)
-        bl.addWidget(hint2)
-        bl.addWidget(self.pending_view, 1)
-
-        split = QSplitter(Qt.Vertical)
-        split.addWidget(top)
-        split.addWidget(bottom)
-        split.setChildrenCollapsible(False)
-        split.setSizes([500, 300])
-        lay.addWidget(split, 1)
+        lay.addWidget(self.empty)
+        lay.addWidget(self.view, 1)
 
     def _open_root(self):
         root = Path(self.svc.settings.library_root).expanduser()
@@ -177,6 +134,8 @@ class LibraryPage(QWidget):
         open_path(str(root))
 
     def refresh(self):
+        if is_editing(self.view):
+            return
         self.root_label.setText(f"  {self.svc.settings.library_root}")
         groups = lib.duplicate_groups(self.svc.db)
         rows = []
@@ -185,37 +144,16 @@ class LibraryPage(QWidget):
             d["dup"] = groups.get(r["id"])
             d["exists"] = Path(r["library_path"]).exists()
             rows.append(d)
-        self.model.set_rows(rows)
+        set_rows_keep(self.view, self.proxy, rows)
         self.apply_filter()
-        if not getattr(self, "_rescored", False):
-            self._rescored = True
-            try:  # scores saved by older versions could be too low (title counted twice when tags were read)
-                self.svc.rescore_waiting_files()
-            except Exception:
-                pass
-        pending = self.svc.pending_files()
-        self.pending_model.set_rows(pending)
-        self.pending_title.setText(f"Waiting for approval ({len(pending)})")
-        for w in (self.approve_btn, self.approve_all_btn):
-            w.setEnabled(bool(pending) and self.pending_progress.isHidden())
-        if rows:
-            self.empty.setVisible(False)
-        else:
-            self.empty.setVisible(True)
-            self.empty.setText(
-                "Your library is empty. Downloaded files are not added automatically: each one is checked and then "
-                "copied in when you approve it. Select files under “Waiting for approval” below and press "
-                "“Approve selected → library” (or approve one at a time in Search results). Playlists are on the "
-                "Playlist page." if pending else
-                "Your library is empty. Download tracks from the Playlist page, or press “Scan folders for matches” "
-                "to find files you already have; they will then appear below, ready to approve.")
+        self.empty.setVisible(not rows)
 
     def apply_filter(self):
         t = self.text.text().lower()
         dups = self.only_dups.isChecked()
         self.proxy.predicate = lambda r: (not dups or r.get("dup")) and (
             not t or t in f"{r['artist']} {r['title']} {r['album']} {r['label']} {r['genre_folder']}".lower())
-        self.proxy.invalidateFilter()
+        self.proxy.invalidate()
         n_d = len({r["dup"] for r in self.model.rows if r.get("dup")})
         self.count.setText(f"{self.proxy.rowCount()} files" + (f" · {n_d} duplicate groups" if n_d else ""))
 
@@ -227,11 +165,21 @@ class LibraryPage(QWidget):
             except ValueError:
                 QMessageBox.warning(self, "Invalid BPM", "BPM must be a number")
                 return
+        if key == "genre_folder":
+            v = v or "Unsorted"
+            if v not in folder_names(self.svc) and QMessageBox.question(
+                    self, "New folder", f"There is no folder called “{v}” yet. Create it?") != QMessageBox.Yes:
+                return self.refresh_later()
+            QTimer.singleShot(0, lambda: self._move([row], v))
+            return
         try:
             lib.update_entry(self.svc.db, self.svc.settings, row["id"], {key: v})
         except Exception as e:
             QMessageBox.critical(self, "Update failed", str(e))
-        self.refresh()
+        self.refresh_later()
+
+    def refresh_later(self):
+        QTimer.singleShot(0, self.refresh)  # the cell editor is still open while its value is being saved
 
     def menu(self, pos):
         rows = selected_rows(self.view, self.proxy)
@@ -240,138 +188,55 @@ class LibraryPage(QWidget):
         m = QMenu(self)
         m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["library_path"]))
         if rows[0]["source_path"]:
-            m.addAction("Reveal original source", lambda: reveal_in_finder(rows[0]["source_path"]))
+            m.addAction("Show the original download", lambda: reveal_in_finder(rows[0]["source_path"]))
         fm = m.addMenu("Move to folder")
-        for f in [r[0] for r in self.svc.settings.genre_rules] + ["Unsorted"]:
+        for f in folder_names(self.svc):
             fm.addAction(f, lambda f=f: self._move(rows, f))
-        m.addAction("Re-write tags", lambda: self._retag(rows))
+        m.addAction("Write the tags again", lambda: self._retag(rows))
         m.addSeparator()
-        m.addAction("Remove from library (keep file)", lambda: self._remove(rows, False))
-        m.addAction("Remove and delete library copy…", lambda: self._remove(rows, True))
+        m.addAction(f"Remove from library{f' ({len(rows)})' if len(rows) > 1 else ''}…", lambda: self._remove(rows))
         m.exec(self.view.viewport().mapToGlobal(pos))
 
     def _move(self, rows, folder):
+        rows = [r for r in rows if r["genre_folder"] != folder]
+        if not rows or not confirm_move(self, self.svc, [r["id"] for r in rows]):
+            self.refresh()
+            return
         for r in rows:
             try:
                 lib.update_entry(self.svc.db, self.svc.settings, r["id"], {"genre_folder": folder})
             except Exception as e:
                 QMessageBox.critical(self, "Move failed", str(e))
+                break
         self.refresh()
+        self.changed.emit()
 
     def _retag(self, rows):
         for r in rows:
             try:
                 lib.update_entry(self.svc.db, self.svc.settings, r["id"], {"artist": r["artist"]})
-                lib.write_tags(Path(r["library_path"]), {"artist": r["artist"], "title": r["title"], "album": r["album"],
-                                                         "genre": r["genre"], "bpm": r["bpm"], "key": r["musical_key"],
-                                                         "isrc": r["isrc"], "label": r["label"], "year": r["year"]})
             except Exception as e:
                 QMessageBox.critical(self, "Tagging failed", str(e))
+                break
         self.refresh()
 
-    def _remove(self, rows, delete):
-        if delete and QMessageBox.question(
-                self, "Delete library copies",
-                f"Delete {len(rows)} file(s) from the CrateDigger library folder?\n\nOnly the library copies are "
-                "deleted; the original source files are not touched. This cannot be undone.") != QMessageBox.Yes:
+    def _remove(self, rows):
+        n = len(rows)
+        known = rekordbox.files_rekordbox_knows(self.svc.db, [r["id"] for r in rows])
+        text = (f"Remove {n} song{'s' if n != 1 else ''} from your library?\n\nThe library copy goes to the Trash. "
+                "The original download stays where it is, and the song waits on the Review page again.")
+        if known:
+            text += (f"\n\n{len(known)} of them may be in your rekordbox collection. Rekordbox will show "
+                     "them as missing.")
+        if QMessageBox.question(self, "Remove from library", text) != QMessageBox.Yes:
             return
-        for r in rows:
-            lib.remove_entry(self.svc.db, self.svc.settings, r["id"], delete_copy=delete)
+        try:
+            self.svc.remove_from_library([r["id"] for r in rows])
+        except Exception as e:
+            QMessageBox.critical(self, "Not removed", str(e))
         self.refresh()
         self.changed.emit()
 
-    def pending_menu(self, pos):
-        rows = selected_rows(self.pending_view, self.pending_proxy)
-        if not rows:
-            return
-        m = QMenu(self)
-        m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["local_path"]))
-        m.addAction(f"Approve{' ' + str(len(rows)) + ' files' if len(rows) > 1 else ''} → library",
-                    lambda: self.approve_pending(False))
-        m.exec(self.pending_view.viewport().mapToGlobal(pos))
-
-    @needs_fresh_av
-    def approve_pending(self, everything: bool):
-        rows = self.pending_model.rows if everything else selected_rows(self.pending_view, self.pending_proxy)
-        if not rows:
-            QMessageBox.information(self, "Nothing selected", "Select one or more files in “Waiting for approval” "
-                                    "first, or press “Approve all that pass”.")
-            return
-        for w in (self.approve_btn, self.approve_all_btn):
-            w.setEnabled(False)
-        self.pending_progress.setVisible(True)
-
-        def prog(i, n, msg):
-            self.pending_progress.setMaximum(max(n, 1))
-            self.pending_progress.setValue(i)
-            self.pending_label.setText(f"{i}/{n}")
-
-        def finish():
-            self.pending_progress.setVisible(False)
-            self.pending_label.setText("")
-            self.refresh()
-            self.changed.emit()
-
-        def done(res):
-            finish()
-            msg = f"Checked {res['checked']} file(s): {res['approved']} approved and copied into the library."
-            if res["skipped"]:
-                shown = "\n".join("• " + s for s in res["skipped"][:15])
-                more = f"\n…and {len(res['skipped']) - 15} more" if len(res["skipped"]) > 15 else ""
-                msg += (f"\n\n{len(res['skipped'])} not added:\n\n{shown}{more}")
-                if everything:
-                    msg += ("\n\nTo add any of these anyway, select them in “Waiting for approval” and press "
-                            "“Approve selected → library”.")
-            QMessageBox.information(self, "Approve", msg)
-
-        def fail(msg):
-            finish()
-            QMessageBox.critical(self, "Approve failed", msg)
-
-        self.workers.append(run_bg(self.svc.approve_pending, [r["cid"] for r in rows], on_done=done, on_fail=fail,
-                                   on_progress=prog, strict=everything))
-
-    @needs_fresh_av
-    def scan(self):
-        folders = list(self.svc.settings.watch_folders) + list(self.svc.settings.existing_collection)
-        folders = [f for f in folders if f and Path(f).expanduser().is_dir()]
-        if not folders:
-            QMessageBox.information(self, "No folders", "Add watch folders in Settings (e.g. your Nicotine+ downloads "
-                                    "folder).")
-            return
-        self.scan_btn.setEnabled(False)
-        self.progress.setVisible(True)
-
-        def prog(i, n, msg):
-            self.progress.setMaximum(max(n, 1))
-            self.progress.setValue(i)
-            self.progress_label.setText(f"{i}/{n}")
-
-        def done(n):
-            self.scan_btn.setEnabled(True)
-            self.progress.setVisible(False)
-            self.progress_label.setText(f"{n} new local matches")
-            self.refresh()
-            self.changed.emit()
-
-        def fail(msg):
-            self.scan_btn.setEnabled(True)
-            self.progress.setVisible(False)
-            QMessageBox.critical(self, "Scan failed", msg)
-
-        self.workers.append(run_bg(self.svc.scan_folders, folders, on_done=done, on_fail=fail, on_progress=prog))
-
     def export(self):
-        try:
-            res = rekordbox.export(self.svc.db, self.svc.settings)
-        except Exception as e:
-            QMessageBox.critical(self, "Export failed", str(e))
-            return
-        msg = (f"Exported {res['tracks']} tracks and {len(res['playlists'])} playlists.\n\n{res['xml']}\n\n"
-               "In rekordbox: Preferences → Advanced → Database → rekordbox xml → Imported Library: choose this "
-               "file. Then show “rekordbox xml” in the tree (Preferences → View → Layout) and import the "
-               "CrateDigger playlists. M3U8 playlists are also in the M3U8 folder next to it.")
-        if res["missing_files"]:
-            msg += f"\n\n{res['missing_files']} library entries were skipped because their file is missing."
-        QMessageBox.information(self, "Rekordbox export", msg)
-        reveal_in_finder(res["xml"])
+        send_to_rekordbox(self, self.svc)
+        self.refresh()

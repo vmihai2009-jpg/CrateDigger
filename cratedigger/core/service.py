@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import Callable
 
 from . import library as lib
+from . import rekordbox
 from .audio_analysis import analyze_file
 from .bridge import NicotineBridge
 from .csv_import import ImportResult, import_csv
 from .db import Database, dumps, loads
+from .genres import UNSORTED, genre_folder_for
 from .matching import TrackRef, score_candidate
 from .quality import AUDIO_EXTS, assess_reported
 from .security import name_risks, scan_file, update_signatures_if_new_day
@@ -33,6 +35,7 @@ DL_PROGRESS = {"Queued", "Getting status", "Transferring", "Paused", "Finished"}
 DL_TRANSIENT = {"Connection timeout", "Connection closed", "User logged off"}
 DL_RETRY_GRACE_S = 180
 DL_MAX_ATTEMPTS = 3
+DL_ACTIVE = ("queued_download", "downloading")  # candidate states: Nicotine+ is working on it
 
 TRACK_STATUSES = ["new", "queued", "searching", "review", "missing", "selected", "downloading",
                   "downloaded", "in_library", "failed"]
@@ -50,10 +53,51 @@ class Service:
         self.db = db
         self.settings = settings
         self.bridge = bridge or NicotineBridge()
+        self._synced_session = ""   # plugin session our unfinished downloads were last reported to
+        self._disk_index: tuple[float, dict] = (0.0, {})
+        self._exported = ""         # what the rekordbox file held when it was last written (see export_is_stale)
+        if rekordbox.xml_path(settings).exists() and not self.db.scalar("SELECT COUNT(exported_at) FROM library"):
+            self.db.exec("UPDATE library SET exported_at=datetime('now')")  # exported before 0.4.9 kept track
+        self.repair_statuses()
+
+    def repair_statuses(self) -> int:
+        """A track with a library entry is in the library. (Before 0.4.6 every launch replayed old download events
+        and moved such tracks back to 'downloaded'.)"""
+        n = self.db.scalar("SELECT COUNT(*) FROM tracks WHERE status!='in_library' AND id IN "
+                           "(SELECT track_id FROM library)") or 0
+        if n:
+            self.db.exec("UPDATE tracks SET status='in_library' WHERE id IN (SELECT track_id FROM library)")
+            log.info("Repaired %d tracks that are in the library but were not shown as such", n)
+        return n
 
     # ================================================================ import
-    def import_csv(self, path: str | Path, name: str | None = None) -> ImportResult:
-        return import_csv(self.db, path, self.settings, name)
+    def import_csv(self, path: str | Path, name: str | None = None, reuse_playlist: bool = True) -> ImportResult:
+        """Import a playlist. One with the same name gets the new songs, unless reuse_playlist is off."""
+        return import_csv(self.db, path, self.settings, name, reuse_playlist)
+
+    def playlist_named(self, name: str) -> int | None:
+        return self.db.scalar("SELECT id FROM playlists WHERE name=? ORDER BY id LIMIT 1", (name,))
+
+    def rename_playlist(self, playlist_id: int, name: str) -> None:
+        self.db.exec("UPDATE playlists SET name=? WHERE id=?", (name, playlist_id))
+
+    def delete_playlist(self, playlist_id: int) -> dict:
+        """Delete a playlist, with the tracks that are in no other playlist (see remove_tracks). Files stay."""
+        tids = [r[0] for r in self.db.q("SELECT track_id FROM playlist_tracks WHERE playlist_id=?", (playlist_id,))]
+        res = self.remove_tracks(tids, playlist_id)
+        self.db.exec("DELETE FROM playlists WHERE id=?", (playlist_id,))
+        return res
+
+    def sort_unsorted(self) -> int:
+        """Apply the genre rules to tracks without a folder that are not in the library yet."""
+        n = 0
+        for t in self.db.q("SELECT id, genres FROM tracks WHERE COALESCE(genre_folder, '') IN ('', ?) AND "
+                           "status!='in_library' AND COALESCE(genres, '')!=''", (UNSORTED,)):
+            folder = genre_folder_for(t["genres"], self.settings.genre_rules)
+            if folder != UNSORTED:
+                self.db.exec("UPDATE tracks SET genre_folder=? WHERE id=?", (folder, t["id"]))
+                n += 1
+        return n
 
     def import_inbox(self) -> list[tuple[str, ImportResult | str]]:
         """Import every playlist CSV another app (Minapp) dropped in the inbox folder, then move it to inbox/done
@@ -131,7 +175,9 @@ class Service:
                          (tid, q, "nicotine", "sent", rid))
             self.bridge.search(q, window_s=self.settings.search_window_s, interval_s=self.settings.search_interval_s,
                                max_results=self.settings.max_results_per_track, request_id=rid)
-            self.db.exec("UPDATE tracks SET status='queued' WHERE id=?", (tid,))
+            # searching again must not hide that a file is on its way or already here
+            self.db.exec("UPDATE tracks SET status='queued' WHERE id=? AND status NOT IN ('downloading','downloaded')",
+                         (tid,))
             n += 1
         if n:
             log.info("Queued %d searches", n)
@@ -155,13 +201,10 @@ class Service:
 
     def remove_tracks(self, track_ids: list[int], playlist_id: int | None = None) -> dict:
         """Take tracks off a playlist (or, with no playlist, out of CrateDigger). A track that ends up in no
-        playlist is deleted with its searches and results. Tracks that are downloading are left alone, and files
-        already in the library or on disk are never touched. Returns {"removed", "deleted", "kept_downloading"}."""
-        busy = {r[0] for r in self.db.q(
-            f"SELECT id FROM tracks WHERE status='downloading' AND id IN ({','.join('?' * len(track_ids))})",
-            track_ids)} if track_ids else set()
-        ids = [t for t in track_ids if t not in busy]
-        removed = deleted = 0
+        playlist is deleted with its searches and results, and its download is cancelled. Files
+        already in the library or on disk are never touched. Returns {"removed", "deleted", "cancelled"}."""
+        ids = list(track_ids)
+        removed = deleted = cancelled = 0
         if ids:
             self._cancel_track_searches(ids)
             marks = ",".join("?" * len(ids))
@@ -177,15 +220,26 @@ class Service:
                     om = ",".join("?" * len(orphans))
                     if playlist_id is None:
                         removed = c.execute(f"DELETE FROM playlist_tracks WHERE track_id IN ({om})", orphans).rowcount
+                    stop = c.execute(f"SELECT * FROM candidates WHERE track_id IN ({om}) AND state IN (?,?)",
+                                     [*orphans, *DL_ACTIVE]).fetchall()
+                    for cand in stop:
+                        self._stop_transfer(cand)
+                    cancelled = len(stop)
                     deleted = c.execute(f"DELETE FROM tracks WHERE id IN ({om})", orphans).rowcount
-        log.info("Removed %d tracks from playlist %s; %d deleted; %d skipped (downloading)",
-                 removed, playlist_id, deleted, len(busy))
-        return {"removed": removed, "deleted": deleted, "kept_downloading": len(busy)}
+        log.info("Removed %d tracks from playlist %s; %d deleted; %d downloads cancelled",
+                 removed, playlist_id, deleted, cancelled)
+        return {"removed": removed, "deleted": deleted, "cancelled": cancelled}
 
     def process_bridge_events(self) -> set[int]:
         """Apply new plugin events to the DB. Returns ids of tracks that changed."""
         changed: set[int] = set()
-        for stream, ev in self.bridge.read_new():
+        first_read = not self.bridge.has_position
+        events = self.bridge.read_new()
+        if first_read:  # history from before 0.4.6: only the latest request of each candidate still matters
+            latest = {str(ev.get("id")).split("_")[0]: ev.get("id") for st, ev in events if st == "downloads"}
+            events = [(st, ev) for st, ev in events
+                      if st != "downloads" or latest.get(str(ev.get("id")).split("_")[0]) == ev.get("id")]
+        for stream, ev in events:
             try:
                 if stream == "downloads":
                     tid = self._download_event(ev)
@@ -195,6 +249,7 @@ class Service:
                     changed.add(tid)
             except Exception:
                 log.exception("failed to apply bridge event %s %s", stream, ev.get("ev"))
+        self.bridge.commit()
         return changed
 
     def _search_event(self, rid: str, ev: dict) -> int | None:
@@ -326,6 +381,7 @@ class Service:
         st = self.bridge.status()
         if not st.plugin_running:
             return
+        self.sync_downloads(st.session)
         if st.logged_in:
             self.retry_stale_downloads()
         grace = self.settings.search_window_s + 120
@@ -352,13 +408,48 @@ class Service:
             return
         if state == "selected":
             self.db.exec("UPDATE candidates SET state='new' WHERE track_id=? AND state='selected'", (c["track_id"],))
+        if state in ("rejected", "new"):  # the same file from other sharers gets the same verdict
+            same = [r["id"] for r in self._same_file(c)] if state == "rejected" else []
+            if c["state"] in DL_ACTIVE:
+                self._stop_transfer(c)
+            if state == "new" and c["local_path"] and Path(c["local_path"]).exists():
+                state = "downloaded" if c["source"] == "soulseek" else "new"
+            for x in [cid, *same]:
+                self.db.exec("UPDATE candidates SET state=? WHERE id=?", (state, x))
+            self._settle_track(c["track_id"])
+            return
         self.db.exec("UPDATE candidates SET state=? WHERE id=?", (state, cid))
         if state == "selected":
             self.db.exec("UPDATE tracks SET status='selected' WHERE id=? AND status NOT IN ('downloading','downloaded','in_library')",
                          (c["track_id"],))
-        elif state in ("new", "rejected"):
-            if not self.db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND state='selected'", (c["track_id"],)):
-                self.db.exec("UPDATE tracks SET status='review' WHERE id=? AND status='selected'", (c["track_id"],))
+
+    def _same_file(self, c) -> list:
+        """Untouched copies of this very file (same size and type) offered by other sharers."""
+        if c["source"] != "soulseek" or not c["size"]:
+            return []
+        return self.db.q("SELECT * FROM candidates WHERE track_id=? AND id!=? AND source='soulseek' AND size=? AND ext=? "
+                         "AND state IN ('new','selected')", (c["track_id"], c["id"], c["size"], c["ext"]))
+
+    def _settle_track(self, tid: int) -> None:
+        """Work out a track's status from what is really there, after a file or download was dropped."""
+        t = self.db.one("SELECT status FROM tracks WHERE id=?", (tid,))
+        if t is None or t["status"] in ("new", "queued", "searching"):
+            return
+        states = {r[0] for r in self.db.q("SELECT DISTINCT state FROM candidates WHERE track_id=?", (tid,))}
+        if self.db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (tid,)):
+            status = "in_library"
+        elif states & set(DL_ACTIVE) or "failed" in states:  # 'failed' is still waiting for its automatic retry
+            status = "downloading"
+        elif "downloaded" in states:
+            status = "downloaded"
+        elif "selected" in states:
+            status = "selected"
+        elif self.db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND score>=? AND state='new'",
+                            (tid, self.settings.min_match_score)):
+            status = "review"
+        else:
+            status = "missing"
+        self.db.exec("UPDATE tracks SET status=? WHERE id=?", (status, tid))
 
     def authorize(self, cid: int, basis: str, note: str = "") -> None:
         if basis not in AUTH_BASES:
@@ -389,9 +480,61 @@ class Service:
         rid = f"d{cid}_{uuid.uuid4().hex[:8]}"
         self.bridge.download(c["username"], c["path"], c["size"] or 0, attrs,
                              {"basis": auth["basis"], "note": auth["note"]}, request_id=rid)
-        self.db.exec("UPDATE candidates SET state='queued_download', dl_status='Sent to Nicotine+' WHERE id=?", (cid,))
-        self.db.exec("UPDATE tracks SET status='downloading' WHERE id=?", (c["track_id"],))
+        self.db.exec("UPDATE candidates SET state='queued_download', dl_status='Sent to Nicotine+', dl_request_id=?, "
+                     "dl_percent=NULL, dl_place=NULL, dl_failed_at=NULL, dl_hidden=0, dl_requested_at=? WHERE id=?",
+                     (rid, now(), cid))
+        self.db.exec("UPDATE tracks SET status='downloading' WHERE id=? AND status!='in_library'", (c["track_id"],))
         return rid
+
+    def sync_downloads(self, session: str) -> int:
+        """After Nicotine+ (or CrateDigger) restarted, ask the plugin about every unfinished download again. It answers
+        with the current status, 'finished', or 'gone' if the download is no longer in Nicotine+."""
+        if not session or session == self._synced_session:
+            return 0
+        self._synced_session = session
+        rows = self.db.q("SELECT * FROM candidates WHERE state IN ('queued_download','downloading','failed') "
+                         "AND source='soulseek'")
+        for c in rows:
+            rid = c["dl_request_id"]
+            if not rid:
+                rid = f"d{c['id']}_{uuid.uuid4().hex[:8]}"
+                self.db.exec("UPDATE candidates SET dl_request_id=? WHERE id=?", (rid, c["id"]))
+            self.bridge.watch_download(rid, c["username"], c["path"])
+        if rows:
+            log.info("Checking %d unfinished downloads with Nicotine+", len(rows))
+        return len(rows)
+
+    def _stop_transfer(self, c) -> None:
+        self.bridge.cancel_download(c["dl_request_id"] or f"d{c['id']}_none", c["username"], c["path"])
+
+    def _find_download(self, c) -> str | None:
+        """Look for a finished download in the watch folders by its file name and exact size."""
+        t, index = self._disk_index
+        if time.time() - t > 30:
+            index = {}
+            for folder in self.settings.watch_folders:
+                root = Path(folder).expanduser()
+                if folder.strip() and root.is_dir():
+                    for p in root.rglob("*"):
+                        if p.suffix.lower().lstrip(".") in AUDIO_EXTS and p.is_file():
+                            index.setdefault(p.stat().st_size, []).append(p)
+            self._disk_index = (time.time(), index)
+        stem = path_parts(c["path"])[1]
+        for p in index.get(c["size"], []):
+            if p.stem.startswith(stem) and p.suffix.lower().lstrip(".") == c["ext"]:
+                return str(p)
+        return None
+
+    def _download_finished(self, c, real_path: str | None) -> None:
+        path = real_path or self._find_download(c)
+        if not path:
+            self.db.exec("UPDATE candidates SET state='abandoned', dl_status='Finished, but the file is no longer in the "
+                         "downloads folder' WHERE id=?", (c["id"],))
+            self._settle_track(c["track_id"])
+            return
+        self.db.exec("UPDATE candidates SET state='downloaded', dl_status='Finished', dl_percent=100, local_path=? WHERE id=?",
+                     (path, c["id"]))
+        self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status!='in_library'", (c["track_id"],))
 
     def _download_event(self, ev: dict) -> int | None:
         rid = ev.get("id") or ""
@@ -405,12 +548,14 @@ class Service:
         if c is None:
             return None
         kind = ev.get("ev")
+        if c["dl_request_id"] and c["dl_request_id"] != rid:
+            return None  # an older request for this file
+        if c["state"] not in ("authorized", "failed", *DL_ACTIVE) and not (c["state"] == "abandoned" and kind == "finished"):
+            return None  # settled already: finished, rejected, cancelled or replaced by another sharer
         if kind == "queued":
             self.db.exec("UPDATE candidates SET state='queued_download', dl_status='Queued in Nicotine+' WHERE id=?", (cid,))
         elif kind == "status":
             status = ev.get("status") or ""
-            if c["state"] == "abandoned":
-                return c["track_id"]  # replaced by a retry; ignore late updates
             if status not in DL_PROGRESS:
                 if c["state"] != "failed":
                     self.db.exec("UPDATE candidates SET state='failed', dl_status=?, dl_failed_at=? WHERE id=?",
@@ -419,12 +564,16 @@ class Service:
                     self.retry_download(cid)  # permanent (e.g. 'File not shared.'): switch sharer now
             else:
                 state = "downloading" if status == "Transferring" else "queued_download"
-                self.db.exec("UPDATE candidates SET state=?, dl_status=?, dl_percent=?, dl_failed_at=NULL WHERE id=?",
-                             (state, status, ev.get("percent"), cid))
+                self.db.exec("UPDATE candidates SET state=?, dl_status=?, dl_percent=?, dl_place=?, dl_failed_at=NULL "
+                             "WHERE id=?", (state, status, ev.get("percent"), ev.get("place"), cid))
         elif kind == "finished":
-            self.db.exec("UPDATE candidates SET state='downloaded', dl_status='Finished', dl_percent=100, local_path=? WHERE id=?",
-                         (ev.get("real_path"), cid))
-            self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=?", (c["track_id"],))
+            self._download_finished(c, ev.get("real_path"))
+        elif kind == "gone":  # not in Nicotine+ any more: it may have finished while we were not looking
+            if self._find_download(c):
+                self._download_finished(c, None)
+            else:
+                self.db.exec("UPDATE candidates SET state='cancelled', dl_status='Removed in Nicotine+' WHERE id=?", (cid,))
+                self._settle_track(c["track_id"])
         elif kind in ("failed", "rejected"):
             self.db.exec("UPDATE candidates SET state='failed', dl_status=?, dl_failed_at=? WHERE id=?",
                          (ev.get("error"), time.time(), cid))
@@ -441,13 +590,14 @@ class Service:
         attempts = self.db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND state IN ('failed','abandoned')",
                                   (tid,))
         nxt = None
-        if auth is not None and attempts < DL_MAX_ATTEMPTS:
+        in_library = self.db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (tid,))
+        if auth is not None and attempts < DL_MAX_ATTEMPTS and not in_library:
             bad_users = {r[0] for r in self.db.q(
                 "SELECT username FROM candidates WHERE track_id=? AND state IN ('failed','abandoned')", (tid,))}
             nxt = self.best_download_candidate(tid, exclude_users=bad_users)
         self.db.exec("UPDATE candidates SET state='abandoned' WHERE id=?", (cid,))
         if nxt is None:
-            self.db.exec("UPDATE tracks SET status='review' WHERE id=? AND status='downloading'", (tid,))
+            self._settle_track(tid)
             log.info("Download for track %s failed (%s); no other sharer to try after %d attempts",
                      tid, c["dl_status"], attempts)
             return None
@@ -461,6 +611,63 @@ class Service:
             return None
         log.info("Retrying track %s with %s (after %s from %s)", tid, nxt["username"], c["dl_status"], c["username"])
         return nxt["id"]
+
+    # ---------------------------------------------------------------- what the Downloads page shows and does
+    def downloads(self) -> list[dict]:
+        """One row per track with a download that was started and not dismissed: the running one, else the latest."""
+        rows = self.db.q(
+            """SELECT c.*, t.artists, t.title, t.status AS track_status,
+                      (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
+                        WHERE pt.track_id=t.id) AS playlists
+               FROM candidates c JOIN tracks t ON t.id=c.track_id
+               WHERE c.source='soulseek' AND COALESCE(c.dl_hidden, 0)=0
+                 AND c.state IN ('queued_download','downloading','failed','abandoned','cancelled','downloaded')
+               ORDER BY c.track_id, (c.state IN ('queued_download','downloading')) DESC, (c.state='failed') DESC,
+                        (c.state='downloaded') DESC, c.dl_requested_at DESC, c.dl_failed_at DESC, c.id DESC""")
+        out, seen = [], set()
+        for r in rows:
+            if r["track_id"] in seen:
+                continue
+            seen.add(r["track_id"])
+            if r["track_status"] == "in_library" and r["state"] not in DL_ACTIVE:
+                continue  # done; nothing left to follow
+            d = dict(r)
+            d["group"] = ("active" if r["state"] in (*DL_ACTIVE, "failed") else
+                          "finished" if r["state"] == "downloaded" else "stopped")
+            out.append(d)
+        return out
+
+    def cancel_download(self, cid: int) -> None:
+        c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+        if c is None or c["state"] not in (*DL_ACTIVE, "failed"):
+            return
+        self._stop_transfer(c)
+        self.db.exec("UPDATE candidates SET state='cancelled', dl_status='Cancelled' WHERE id=?", (cid,))
+        self._settle_track(c["track_id"])
+
+    def retry_same(self, cid: int) -> None:
+        """Ask the same sharer again, under the permission already recorded for this file."""
+        self.request_download(cid, refresh_av=False)
+
+    def try_another_copy(self, cid: int) -> int | None:
+        """Give up on this copy and fetch the next best one, under the same permission. None if there is no other."""
+        c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+        auth = self.authorization_for(cid)
+        if c is None or auth is None:
+            return None
+        nxt = self.best_download_candidate(c["track_id"], exclude_users={c["username"]})
+        if nxt is None:
+            return None
+        self.cancel_download(cid)
+        self.authorize(nxt["id"], auth["basis"], f"{auth['note'] or ''} [another copy instead of {c['username']}'s]".strip())
+        self.request_download(nxt["id"], refresh_av=False)
+        return nxt["id"]
+
+    def dismiss_download(self, cid: int) -> None:
+        """Take a stopped or finished download off the list. The track, its results and any file stay."""
+        tid = self.db.scalar("SELECT track_id FROM candidates WHERE id=?", (cid,))
+        self.db.exec("UPDATE candidates SET dl_hidden=1 WHERE track_id=? AND state IN ('abandoned','cancelled','downloaded')",
+                     (tid,))
 
     def retry_stale_downloads(self) -> int:
         """Retry transient failures that Nicotine+ did not recover from within the grace period."""
@@ -550,6 +757,8 @@ class Service:
         c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
         if c is None or not c["local_path"]:
             raise ValueError("candidate has no local file yet")
+        if not Path(c["local_path"]).exists():
+            raise ValueError(f"the file is no longer on disk: {c['local_path']}")
         t = self.db.one("SELECT * FROM tracks WHERE id=?", (c["track_id"],))
         expected = (t["duration_ms"] or 0) / 1000 or None
         # Security first: a file that fails the structural checks is never parsed further.
@@ -586,7 +795,7 @@ class Service:
                      "sample_rate=COALESCE(?, sample_rate), bit_depth=COALESCE(?, bit_depth) WHERE id=?",
                      (m.score, a.duration_s, a.bitrate, a.sample_rate, a.bit_depth, cid))
         if t["status"] not in ("in_library",):
-            self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=?", (t["id"],))
+            self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status!='in_library'", (t["id"],))
         self._auto_approve_file(lid, sec.status, a.verdict, m.score)
         return lid
 
@@ -594,15 +803,38 @@ class Service:
         return self.db.one("SELECT * FROM local_files WHERE candidate_id=? ORDER BY id DESC", (cid,))
 
     def approve(self, local_file_id: int, genre_folder: str | None = None, allow_duplicate: bool = False) -> int:
-        lid = lib.approve(self.db, self.settings, local_file_id, genre_folder=genre_folder,
-                          allow_duplicate=allow_duplicate)
-        tid = self.db.scalar("SELECT track_id FROM library WHERE id=?", (lid,))
-        try:
-            from .rekordbox import refresh_exports_for_track
-            refresh_exports_for_track(self.db, self.settings, tid)
-        except Exception:
-            log.exception("could not add approved track to exported playlist folders")
-        return lid
+        return lib.approve(self.db, self.settings, local_file_id, genre_folder=genre_folder,
+                           allow_duplicate=allow_duplicate)
+
+    # ================================================================ library and rekordbox
+    def remove_from_library(self, library_ids: list[int]) -> None:
+        """Library copies go to the Trash. The files they were made from stay, and wait for approval again."""
+        for lid in library_ids:
+            tid = self.db.scalar("SELECT track_id FROM library WHERE id=?", (lid,))
+            lib.remove_entry(self.db, self.settings, lid, copy="trash")
+            if tid:
+                self._settle_track(tid)
+
+    def library_ids(self, track_ids: list[int]) -> list[int]:
+        return [r[0] for t in track_ids for r in self.db.q("SELECT id FROM library WHERE track_id=?", (t,))]
+
+    def set_genre_folder(self, track_ids: list[int], folder: str) -> None:
+        """Songs that are in the library already move there; the others go there when they are approved."""
+        for t in track_ids:
+            self.db.exec("UPDATE tracks SET genre_folder=? WHERE id=?", (folder, t))
+        for lid in self.library_ids(track_ids):
+            lib.update_entry(self.db, self.settings, lid, {"genre_folder": folder})
+
+    def export_rekordbox(self) -> dict:
+        sig = rekordbox.signature(self.db, self.settings)
+        res = rekordbox.export(self.db, self.settings)
+        self._exported = sig
+        return res
+
+    def export_is_stale(self) -> bool:
+        """The rekordbox file was made before, and something in it has changed since."""
+        return rekordbox.exported_before(self.settings) and \
+            rekordbox.signature(self.db, self.settings) != self._exported
 
     # ================================================================ files waiting for approval
     def file_for_track(self, track_id: int) -> str | None:
@@ -663,16 +895,28 @@ class Service:
             log.info("Re-scored %d waiting files with the current matcher", n)
         return n
 
+    def count_pending(self) -> int:
+        return self.db.scalar(
+            """SELECT COUNT(DISTINCT c.track_id) FROM candidates c JOIN tracks t ON t.id=c.track_id
+               WHERE c.local_path IS NOT NULL AND t.status!='in_library' AND c.state!='rejected'
+                 AND (c.state='downloaded' OR c.source='local')""") or 0
+
     def approve_pending(self, cids: list[int], progress: Callable[[int, int, str], None] | None = None,
-                        min_score: int = 85, strict: bool = True) -> dict:
+                        min_score: int = 85, strict: bool = True, allow_duplicate: bool = False,
+                        cancelled: Callable[[], bool] | None = None) -> dict:
         """Check and approve waiting files into the library.
 
         strict ("approve all that pass"): only files that pass the virus scan and the quality check, and clearly
         match their track, are approved; the rest are left for manual review.
         not strict (the user picked these files by hand): quality warnings and a low match score don't stop
-        them. The virus scan always does, and a track already in the library is never copied twice."""
-        approved, skipped = 0, []
+        them. The virus scan always does, and a track already in the library is only copied again if the user
+        says so (allow_duplicate)."""
+        added, skipped, duplicates = [], [], []
+        checked, stopped = 0, False
         for i, cid in enumerate(cids):
+            if cancelled and cancelled():
+                stopped = True
+                break
             c = self.db.one("SELECT c.*, t.artists, t.title AS ttitle, t.status AS tstatus FROM candidates c "
                             "JOIN tracks t ON t.id=c.track_id WHERE c.id=?", (cid,))
             if c is None:
@@ -680,7 +924,11 @@ class Service:
             name = f"{lib.display_artist(c['artists'])} - {c['ttitle']}"
             if progress:
                 progress(i, len(cids), name)
-            if c["tstatus"] == "in_library":
+            checked += 1
+            if c["tstatus"] == "in_library" and not allow_duplicate:
+                if not strict:
+                    skipped.append(f"{name}: already in the library")
+                    duplicates.append(cid)
                 continue
             if not c["local_path"] or not Path(c["local_path"]).exists():
                 skipped.append(f"{name}: file is no longer on disk")
@@ -689,24 +937,60 @@ class Service:
                 lf = self.local_file_for_candidate(cid)
                 if lf is None or lf["path"] != c["local_path"]:
                     lf = self.db.one("SELECT * FROM local_files WHERE id=?", (self.analyze_candidate(cid),))
-                if self.db.scalar("SELECT status FROM tracks WHERE id=?", (c["track_id"],)) == "in_library":
-                    approved += 1  # auto mode approved it during analysis
-                    continue
                 score = self._rescore_local(cid, lf)
-                if lf["av_status"] != "clean":
-                    skipped.append(f"{name}: security scan {lf['av_status']}")
-                elif strict and lf["verdict"] != "ok":
-                    skipped.append(f"{name}: quality warnings ({', '.join(loads(lf['flags'], []) or [])})")
-                elif strict and score < min_score:
-                    skipped.append(f"{name}: uncertain match (score {score})")
-                else:
-                    self.approve(lf["id"])
-                    approved += 1
-            except Exception as e:  # LibraryError (duplicate, blocked), analysis errors
+                warned = lf["verdict"] != "ok" or score < min_score
+                lid = self.db.scalar("SELECT id FROM library WHERE local_file_id=?", (lf["id"],))
+                if lid is None:  # else auto mode approved it during analysis
+                    if lf["av_status"] != "clean":
+                        skipped.append(f"{name}: security scan {lf['av_status']}")
+                        continue
+                    if strict and lf["verdict"] != "ok":
+                        skipped.append(f"{name}: quality warnings ({', '.join(loads(lf['flags'], []) or [])})")
+                        continue
+                    if strict and score < min_score:
+                        skipped.append(f"{name}: uncertain match (score {score})")
+                        continue
+                    lid = self.approve(lf["id"], allow_duplicate=allow_duplicate)
+                added.append({"library_id": lid, "track_id": c["track_id"], "name": name, "warned": warned})
+            except lib.DuplicateError as e:
+                skipped.append(f"{name}: {e}")
+                duplicates.append(cid)
+            except Exception as e:  # LibraryError (blocked), analysis errors
                 skipped.append(f"{name}: {e}")
         if progress:
             progress(len(cids), len(cids), "done")
-        return {"approved": approved, "skipped": skipped, "checked": len(cids)}
+        return {"approved": len(added), "added": added, "skipped": skipped, "duplicates": duplicates,
+                "checked": checked, "stopped": stopped}
+
+    def undo_approve(self, added: list[dict]) -> int:
+        """Take back approvals that were just made: the copies made by them are deleted, the files they were made
+        from are waiting for approval again."""
+        n = 0
+        for a in added:
+            if self.db.one("SELECT id FROM library WHERE id=?", (a["library_id"],)) is None:
+                continue
+            lib.remove_entry(self.db, self.settings, a["library_id"], copy="delete")
+            self._settle_track(a["track_id"])
+            n += 1
+        return n
+
+    def reject(self, cids: list[int]) -> list[tuple[int, str]]:
+        """Turn down files or copies. Returns what undo_reject needs to restore them."""
+        before = []
+        for cid in cids:
+            c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+            if c is None or c["state"] == "rejected":
+                continue
+            before += [(x["id"], "cancelled" if x["state"] in DL_ACTIVE else x["state"])
+                       for x in (c, *self._same_file(c))]
+            self.set_candidate_state(cid, "rejected")
+        return before
+
+    def undo_reject(self, before: list[tuple[int, str]]) -> None:
+        for cid, state in before:
+            self.db.exec("UPDATE candidates SET state=? WHERE id=? AND state='rejected'", (state, cid))
+        for tid in {self.db.scalar("SELECT track_id FROM candidates WHERE id=?", (cid,)) for cid, _ in before}:
+            self._settle_track(tid)
 
     # ================================================================ automatic approval (Settings toggle)
     def auto_mode_active(self) -> bool:
@@ -720,7 +1004,7 @@ class Service:
         t = self.db.one("SELECT status FROM tracks WHERE id=?", (track_id,))
         if t is None or t["status"] not in ("review", "selected"):
             return False
-        c = self.best_download_candidate(track_id, self.settings.auto_min_score)
+        c = self.best_download_candidate(track_id, self.settings.auto_min_score, picked_by_hand=False)
         if c is None:
             return False
         if self.authorization_for(c["id"]) is None:
@@ -764,28 +1048,54 @@ class Service:
             log.info("Auto mode: file %s not approved: %s", local_file_id, e)
 
     # ================================================================ bulk download
-    def best_download_candidate(self, track_id: int, min_score: int = 85, exclude_users: set | None = None):
-        """Best Soulseek candidate to fetch for a track: high match, no security/version problems, best quality."""
-        rows = self.db.q("""SELECT * FROM candidates WHERE track_id=? AND source='soulseek' AND dup_of IS NULL
-                            AND state IN ('new','selected') AND score>=? ORDER BY (state='selected') DESC,
-                            score DESC, quality_tier ASC, free_slot DESC, queue_len ASC, upload_speed DESC""",
-                         (track_id, min_score))
+    def best_download_candidate(self, track_id: int, min_score: int = 85, exclude_users: set | None = None,
+                                picked_by_hand: bool = True):
+        """Best Soulseek candidate to fetch for a track: high match, no security/version problems, best quality.
+        A copy the user chose counts whatever its score (unless picked_by_hand is off), but never a dangerous one."""
+        # The same file from another sharer (dup_of) counts too: it is the best replacement when the first one fails.
+        rows = self.db.q("""SELECT * FROM candidates WHERE track_id=? AND source='soulseek'
+                            AND state IN ('new','selected') AND (score>=? OR (state='selected' AND ?))
+                            ORDER BY (state='selected') DESC,
+                            score DESC, quality_tier ASC, (dup_of IS NULL) DESC, free_slot DESC, queue_len ASC,
+                            upload_speed DESC""",
+                         (track_id, min_score, picked_by_hand))
         # Prefer regular sharers over accounts named after websites (promo/repost bots), at equal eligibility.
-        rows = sorted(rows, key=lambda r: bool(_WEBSITE_USER.search(r["username"] or "")))
+        rows = sorted(rows, key=lambda r: r["state"] != "selected" and bool(_WEBSITE_USER.search(r["username"] or "")))
         for r in rows:
             flags = loads(r["flags"], []) or []
-            if any(f.startswith("SECURITY") or f.startswith("private") or "implies only" in f for f in flags):
+            chosen = r["state"] == "selected" and picked_by_hand
+            if any(f.startswith("SECURITY") or not chosen and (f.startswith("private") or "implies only" in f)
+                   for f in flags):
                 continue
             if exclude_users and r["username"] in exclude_users:
                 continue
             return r
         return None
 
+    def download_plan(self, track_ids: list[int]) -> tuple[list[tuple], dict[str, int]]:
+        """Which file would be downloaded for each track: [(track id, candidate)], and how many are left out by reason."""
+        plan, out = [], {}
+
+        def skip(reason):
+            out[reason] = out.get(reason, 0) + 1
+        for tid in dict.fromkeys(track_ids):
+            status = self.db.scalar("SELECT status FROM tracks WHERE id=?", (tid,))
+            if status in ("downloading", "downloaded", "in_library"):
+                skip({"downloading": "already downloading", "downloaded": "waiting for your approval",
+                      "in_library": "already in the library"}[status])
+            elif (c := self.best_download_candidate(tid)) is not None:
+                plan.append((tid, c))
+            elif self.db.scalar("SELECT COUNT(*) FROM searches WHERE track_id=?", (tid,)):
+                skip("without a safe match of 85 or more (pick a copy by hand)")
+            else:
+                skip("not searched yet")
+        return plan, out
+
     def bulk_authorize_download(self, track_ids: list[int], basis: str, note: str = "") -> dict:
         """Record one authorisation for the best candidate of each track and queue the downloads."""
         update_signatures_if_new_day()
         done, skipped = [], []
-        for tid in track_ids:
+        for tid in dict.fromkeys(track_ids):
             t = self.db.one("SELECT status FROM tracks WHERE id=?", (tid,))
             if t is None or t["status"] in ("in_library", "downloading", "downloaded"):
                 skipped.append(tid)
@@ -803,7 +1113,9 @@ class Service:
         sql = "SELECT * FROM candidates WHERE track_id=?"
         params: list = [track_id]
         if not include_hidden:
-            sql += " AND (score>=? OR state!='new') AND dup_of IS NULL"
+            # a duplicate stays hidden behind its main copy, unless that one failed or was turned down
+            sql += (" AND (score>=? OR state!='new') AND (dup_of IS NULL OR state!='new' OR dup_of IN (SELECT id FROM "
+                    "candidates p WHERE p.state IN ('abandoned','failed','rejected','cancelled')))")
             params.append(self.settings.min_match_score)
         sql += " ORDER BY (state='selected') DESC, score DESC, quality_tier ASC, free_slot DESC, queue_len ASC"
         return self.db.q(sql, params)

@@ -525,11 +525,14 @@ def analyse_set(source: str, *, listen: bool = True, read_text: bool = True, ste
 
 # =========================================================================== into CrateDigger
 def add_to_playlist(db, settings, name: str, tracks: list[SetTrack]) -> tuple[int, int, int]:
-    """Create a playlist holding these tracks (known tracks are reused). Returns (playlist id, added, reused)."""
+    """Put these tracks in the playlist with this name, made if there is none (known tracks are reused). Returns (playlist id, added, reused)."""
     added = reused = 0
     with db.tx() as c:
-        pid = c.execute("INSERT INTO playlists(name, source_path) VALUES (?,?)", (name, "set analysis")).lastrowid
-        for pos, t in enumerate(tracks):
+        prev = c.execute("SELECT p.id, MAX(pt.position) FROM playlists p LEFT JOIN playlist_tracks pt ON "
+                         "pt.playlist_id=p.id WHERE p.name=? GROUP BY p.id ORDER BY p.id LIMIT 1", (name,)).fetchone()
+        pid = prev[0] if prev else c.execute("INSERT INTO playlists(name, source_path) VALUES (?,?)",
+                                             (name, "set analysis")).lastrowid
+        for pos, t in enumerate(tracks, start=0 if not prev or prev[1] is None else prev[1] + 1):
             existing = None
             if t.isrc:
                 existing = c.execute("SELECT id FROM tracks WHERE isrc=?", (t.isrc,)).fetchone()

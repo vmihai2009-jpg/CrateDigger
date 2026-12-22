@@ -12,7 +12,7 @@ import tempfile
 import zlib
 from pathlib import Path
 
-NICOTINE_LIB = Path("/Applications/Nicotine+.app/Contents/Resources/lib")
+NICOTINE_LIB = Path(os.environ.get("NICOTINE_LIB", "/Applications/Nicotine+.app/Contents/Resources/lib"))
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -63,6 +63,8 @@ class FakeTransfer:
         self.username, self.virtual_path, self.size = username, virtual_path, size
         self.status = "Queued"
         self.current_byte_offset = 0
+        self.queue_position = 0
+        self.folder_path = ""
 
 
 class FakeCore:
@@ -91,7 +93,17 @@ class FakeCore:
                 core.removed.append(token)
 
         class _Downloads:
-            transfers = {}
+            def __init__(self):
+                self.transfers = {}
+                self.on_disk = {}  # (user, path) -> finished file
+
+            def clear_downloads(self, downloads=None, statuses=None, clear_deleted=False):
+                for t in downloads:
+                    self.transfers.pop((t.username, t.virtual_path), None)
+
+            def get_complete_download_file_path(self, username, virtual_path, size, download_folder_path=None):
+                p = self.on_disk.get((username, virtual_path))
+                return p or "", bool(p)
 
             def enqueue_download(self, username, virtual_path, folder_path=None, size=0, file_attributes=None,
                                  bypass_filter=False):
@@ -102,7 +114,7 @@ class FakeCore:
         self.downloads = _Downloads()
 
 
-def load_plugin(bridge_dir: Path):
+def load_plugin(bridge_dir: Path, core: FakeCore | None = None):
     slsk, events = _import_pynicotine()
     spec = importlib.util.spec_from_file_location(
         "cratedigger_bridge_under_test", ROOT / "nicotine_plugin" / "cratedigger_bridge" / "__init__.py")
@@ -113,7 +125,8 @@ def load_plugin(bridge_dir: Path):
     mod.RES_DIR = str(bridge_dir / "results")
     mod.MIN_INTERVAL = 0.0
     plugin = mod.Plugin()
-    plugin.core = FakeCore()
+    plugin.core = core or FakeCore()
+    plugin._evaluate = lambda: (True, "test network")  # the VPN safety switch depends on this Mac's connection
     plugin.human_name = "CrateDigger Bridge"
     plugin.log = lambda msg, args=None: None
     plugin.loaded_notification()

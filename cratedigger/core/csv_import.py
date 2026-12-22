@@ -7,8 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .db import Database
-from .genres import genre_folder_for
-from .text import build_queries
+from .genres import UNSORTED, genre_folder_for
+from .text import build_queries, norm, split_artists
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +88,18 @@ def read_csv(path: Path) -> tuple[list[dict], list[str]]:
     return rows, errors
 
 
+def _key(artists: str, title: str) -> str:
+    return " ".join(sorted(norm(a) for a in split_artists(artists or ""))) + "|" + norm(title or "")
+
+
+def _same_song(t, rec: dict) -> bool:
+    """Same artist and title: the same song, unless Spotify's ids or the lengths say that it is another version."""
+    if rec.get("spotify_uri") and t["spotify_uri"] or rec.get("isrc") and t["isrc"] and rec["isrc"] != t["isrc"]:
+        return False
+    a, b = rec.get("duration_ms"), t["duration_ms"]
+    return not (a and b and abs(a - b) > 10_000)
+
+
 def import_csv(db: Database, path: Path | str, settings, playlist_name: str | None = None,
                reuse_playlist: bool = False) -> ImportResult:
     path = Path(path)
@@ -95,13 +107,18 @@ def import_csv(db: Database, path: Path | str, settings, playlist_name: str | No
     name = playlist_name or path.stem
     added = updated = 0
     with db.tx() as c:
-        prev = c.execute("SELECT id FROM playlists WHERE name=? ORDER BY id LIMIT 1", (name,)).fetchone() if reuse_playlist else None
-        if prev:  # sent again from another app: add what is new to the same playlist
+        prev = c.execute("SELECT id FROM playlists WHERE name=? ORDER BY id LIMIT 1", (name,)).fetchone() \
+            if reuse_playlist else None
+        if prev:  # the same playlist again: add what is new to it
             pid = prev[0]
-            start = (c.execute("SELECT MAX(position) FROM playlist_tracks WHERE playlist_id=?", (pid,)).fetchone()[0] or -1) + 1
+            last = c.execute("SELECT MAX(position) FROM playlist_tracks WHERE playlist_id=?", (pid,)).fetchone()[0]
+            start = 0 if last is None else last + 1
         else:
             pid = c.execute("INSERT INTO playlists(name, source_path) VALUES (?,?)", (name, str(path))).lastrowid
             start = 0
+        by_name: dict[str, list] = {}
+        for t in c.execute("SELECT id, artists, title, spotify_uri, isrc, duration_ms FROM tracks"):
+            by_name.setdefault(_key(t["artists"], t["title"]), []).append(t)
         for pos, rec in enumerate(rows, start=start):
             rec["genre_folder"] = genre_folder_for(rec.get("genres") or "", settings.genre_rules)
             rec["search_query"] = build_queries(rec["title"], rec["artists"])[0]
@@ -110,16 +127,24 @@ def import_csv(db: Database, path: Path | str, settings, playlist_name: str | No
                 existing = c.execute("SELECT id FROM tracks WHERE spotify_uri=?", (rec["spotify_uri"],)).fetchone()
             if existing is None and rec.get("isrc"):
                 existing = c.execute("SELECT id FROM tracks WHERE isrc=? AND title=?", (rec["isrc"], rec["title"])).fetchone()
+            if existing is None:
+                existing = next((t for t in by_name.get(_key(rec["artists"], rec["title"]), []) if _same_song(t, rec)), None)
             if existing:
-                tid = existing[0]
-                cols = [k for k in rec if k not in ("search_query",)]
-                c.execute(f"UPDATE tracks SET {', '.join(f'{k}=?' for k in cols)} WHERE id=?",
-                          [rec[k] for k in cols] + [tid])
+                tid = existing["id"]
+                old = c.execute("SELECT * FROM tracks WHERE id=?", (tid,)).fetchone()
+                # never blank out what is known, nor undo a folder that was chosen
+                new = {k: v for k, v in rec.items() if v not in (None, "") and k != "search_query"
+                       and not (k == "genre_folder" and old[k] not in (None, "", UNSORTED))
+                       and not (k == "spotify_uri" and old[k])}
+                if new:
+                    c.execute(f"UPDATE tracks SET {', '.join(f'{k}=?' for k in new)} WHERE id=?", [*new.values(), tid])
                 updated += 1
             else:
                 cols = list(rec)
                 tid = c.execute(f"INSERT INTO tracks({', '.join(cols)}) VALUES ({', '.join('?' * len(cols))})",
                                 [rec[k] for k in cols]).lastrowid
+                by_name.setdefault(_key(rec["artists"], rec["title"]), []).append(
+                    {"id": tid, **{k: rec.get(k) for k in ("spotify_uri", "isrc", "duration_ms")}})
                 added += 1
             c.execute("INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position) VALUES (?,?,?)",
                       (pid, tid, pos))

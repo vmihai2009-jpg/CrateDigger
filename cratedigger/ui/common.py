@@ -143,6 +143,35 @@ def make_table(model: DictTableModel, multi=True) -> tuple[QTableView, SortProxy
     return view, proxy
 
 
+def visible_rows(proxy: SortProxy) -> list[dict]:
+    """The rows on screen, in the order shown: the filter applies."""
+    return [proxy.sourceModel().rows[proxy.mapToSource(proxy.index(i, 0)).row()] for i in range(proxy.rowCount())]
+
+
+def is_editing(view: QTableView) -> bool:
+    return view.state() == QAbstractItemView.State.EditingState
+
+
+def set_rows_keep(view: QTableView, proxy: SortProxy, rows: list[dict], key: str = "id") -> None:
+    """Replace the rows without losing the selection, the scroll position or the order the user sorted by."""
+    sel = {r[key] for r in selected_rows(view, proxy)}
+    x, y = view.horizontalScrollBar().value(), view.verticalScrollBar().value()
+    sm = view.selectionModel()
+    blocked = sm.blockSignals(True)
+    model = proxy.sourceModel()
+    model.set_rows(rows)
+    if sel:
+        for i, r in enumerate(rows):
+            if r[key] in sel:
+                idx = proxy.mapFromSource(model.index(i, 0))
+                if idx.isValid():
+                    sm.select(idx, sm.SelectionFlag.Select | sm.SelectionFlag.Rows)
+    sm.blockSignals(blocked)
+    view.viewport().update()
+    view.horizontalScrollBar().setValue(x)
+    view.verticalScrollBar().setValue(y)
+
+
 def selected_rows(view: QTableView, proxy: SortProxy) -> list[dict]:
     rows = sorted({proxy.mapToSource(i).row() for i in view.selectionModel().selectedRows()})
     return [proxy.sourceModel().rows[r] for r in rows]
@@ -279,27 +308,33 @@ def needs_fresh_av(method):
     def wrapper(self, *args, **kwargs):
         from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
-        from ..core.security import signatures_updated_today, update_signatures_if_new_day
+        from ..core.security import signatures_updated_today, skip_updates, update_signatures_if_new_day
         if signatures_updated_today():
             return method(self, *args, **kwargs)
-        dlg = QProgressDialog("Updating virus definitions before fetching tracks…\n(first time today)", None, 0, 0, self)
+        dlg = QProgressDialog("Updating virus definitions before fetching tracks…\n(first time today)", "Continue without waiting", 0, 0, self)
         dlg.setWindowTitle("CrateDigger")
         dlg.setMinimumDuration(0)
-        dlg.setCancelButton(None)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.show()
 
-        def done(res):
+        waiting = [True]
+
+        def go_on(problem: str = ""):
+            if not waiting:
+                return  # the user went on already
+            waiting.clear()
             dlg.close()
-            if not res.ok:
-                QMessageBox.warning(self, "Virus definitions not updated", res.message)
+            if problem:
+                skip_updates(1)  # files are still scanned, with the definitions there are; try again in an hour
+                QMessageBox.warning(self, "Virus definitions not updated", problem)
             method(self, *args, **kwargs)
 
-        def fail(msg):
-            dlg.close()
-            QMessageBox.warning(self, "Virus definitions not updated", msg)
-            method(self, *args, **kwargs)
-
-        self._av_worker = run_bg(update_signatures_if_new_day, on_done=done, on_fail=fail)
+        def skip():
+            if waiting:
+                skip_updates(1)
+                go_on()
+        dlg.canceled.connect(skip)
+        self._av_worker = run_bg(update_signatures_if_new_day, on_done=lambda res: go_on("" if res.ok else res.message),
+                                 on_fail=go_on)
 
     return wrapper

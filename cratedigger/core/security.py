@@ -251,7 +251,7 @@ def scan_file(path: Path | str) -> ScanResult:
 # --------------------------------------------------------------------------- daily signature update
 # Before the first search / download / folder scan of each calendar day, the virus definitions are refreshed
 # with freshclam. Later actions that day skip it. A failed update (e.g. offline) is reported but does not block:
-# scanning still runs with the existing signatures, and the Dashboard shows their age.
+# scanning still runs with the existing signatures, and Settings shows their age.
 import json as _json
 import threading as _threading
 from datetime import date as _date
@@ -271,8 +271,26 @@ def _read_state() -> dict:
         return {}
 
 
+_skip_until = 0.0
+
+
+def skip_updates(hours: float) -> None:
+    """Don't ask for new definitions for a while: the user chose not to wait, or the update failed just now."""
+    global _skip_until
+    _skip_until = time.time() + hours * 3600
+
+
+def definitions_changed_at() -> float:
+    """When freshclam last ran here (0 if never)."""
+    try:
+        return datetime.fromisoformat(_read_state()["last_attempt"]).timestamp()
+    except (KeyError, ValueError):
+        return 0.0
+
+
 def signatures_updated_today() -> bool:
-    return _read_state().get("last_success_date") == _date.today().isoformat()
+    """Nothing to do before fetching tracks: updated today, or skipped for now."""
+    return time.time() < _skip_until or _read_state().get("last_success_date") == _date.today().isoformat()
 
 
 @dataclass
@@ -284,6 +302,8 @@ class UpdateResult:
 
 def update_signatures_if_new_day(force: bool = False) -> UpdateResult:
     """Run freshclam once per calendar day, before tracks are fetched. Thread-safe; blocks while running."""
+    if not force and signatures_updated_today():  # also while an update the user skipped still runs
+        return UpdateResult(False, True, "Virus definitions already updated today (or skipped)")
     with _UPDATE_LOCK:
         if not force and signatures_updated_today():
             return UpdateResult(False, True, "Virus definitions already updated today")
