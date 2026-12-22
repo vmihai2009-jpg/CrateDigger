@@ -118,19 +118,20 @@ def test_remove_tracks_from_playlist(tmp_path):
     p1, *_ = sa.add_to_playlist(svc.db, svc.settings, "P1", tracks)
     p2, *_ = sa.add_to_playlist(svc.db, svc.settings, "P2", tracks[:1])  # "One" is in both playlists
     ids = {r["title"]: r["id"] for r in svc.db.q("SELECT id, title FROM tracks")}
-    svc.db.exec("UPDATE tracks SET status='downloading' WHERE id=?", (ids["Three"],))
+    svc.db.exec("INSERT INTO candidates(track_id, source, username, path, state) "
+                "VALUES (?,'soulseek','u','@@u/three.flac','downloading')", (ids["Three"],))
     svc.queue_search([ids["Two"]])
     assert svc.db.scalar("SELECT status FROM searches WHERE track_id=?", (ids["Two"],)) == "sent"
 
     res = svc.remove_tracks([ids["One"], ids["Two"], ids["Three"]], p1)
-    assert res == {"removed": 2, "deleted": 1, "kept_downloading": 1}
+    assert res == {"removed": 3, "deleted": 2, "cancelled": 1}
     left = {r[0] for r in svc.db.q("SELECT t.title FROM tracks t")}
-    assert left == {"One", "Three"}  # "One" still in P2, "Three" is downloading
-    assert {r[0] for r in svc.db.q("SELECT track_id FROM playlist_tracks WHERE playlist_id=?", (p1,))} == {ids["Three"]}
+    assert left == {"One"}  # still in P2; the download of "Three" was cancelled
+    assert {r[0] for r in svc.db.q("SELECT track_id FROM playlist_tracks WHERE playlist_id=?", (p1,))} == set()
     assert svc.db.scalar("SELECT COUNT(*) FROM searches WHERE track_id=?", (ids["Two"],)) == 0  # deleted with track
 
     res = svc.remove_tracks([ids["One"]])  # "All tracks" view: delete everywhere
-    assert res == {"removed": 1, "deleted": 1, "kept_downloading": 0}
+    assert res == {"removed": 1, "deleted": 1, "cancelled": 0}
     assert svc.db.scalar("SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=?", (p2,)) == 0
 
 

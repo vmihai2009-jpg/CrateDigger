@@ -91,3 +91,20 @@ def test_blank_library_folder_is_refused(win, monkeypatch):
     win.settings_page.library_root.setText("  ")
     win.settings_page.save()
     assert said and win.svc.settings.library_root == before
+
+
+def test_downloads_page(win, monkeypatch):
+    from cratedigger.core.service import AUTH_BASES
+    svc = win.svc
+    for cid in (1, 4):
+        svc.authorize(cid, AUTH_BASES[2])
+        svc.request_download(cid, refresh_av=False)
+    win.goto("downloads")
+    page = win.downloads
+    assert page.proxy.rowCount() == 2 and not page.notice.isHidden()  # Nicotine+ is not running here
+    page.view.selectRow(0)
+    assert page.b_cancel.isEnabled() and not page.b_again.isEnabled()
+    page.b_cancel.click()
+    assert page.count.text().startswith("1 running · 1 stopped")
+    win._show_download_counts()
+    assert "(1)" in win.nav.item(3).text() and "1 downloading" in win.dl_lbl.text()

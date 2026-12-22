@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (QHBoxLayout, QLabel, QListWidget, QMainWindow, QP
 from . import theme
 from .common import run_bg
 from .dashboard import Dashboard
+from .downloads import DownloadsPage
 from .library_view import LibraryPage
 from .misc_pages import ActivityPage, SettingsPage
 from .playlist import PlaylistPage
@@ -16,8 +17,8 @@ from .set_page import SetPage
 from .updates import UpdateController
 
 log = logging.getLogger(__name__)
-PAGES = ["dashboard", "playlist", "set", "results", "library", "activity", "settings"]
-LABELS = ["Dashboard", "Playlist", "Analyse a set", "Search results", "Library", "Activity", "Settings"]
+PAGES = ["dashboard", "playlist", "set", "downloads", "results", "library", "activity", "settings"]
+LABELS = ["Dashboard", "Playlist", "Analyse a set", "Downloads", "Search results", "Library", "Activity", "Settings"]
 
 
 class MainWindow(QMainWindow):
@@ -57,29 +58,35 @@ class MainWindow(QMainWindow):
         self.dashboard = Dashboard(svc)
         self.playlist = PlaylistPage(svc)
         self.set_page = SetPage(svc)
+        self.downloads = DownloadsPage(svc)
         self.results = ResultsPage(svc)
         self.library = LibraryPage(svc)
         self.activity = ActivityPage()
         self.settings_page = SettingsPage(svc, self.refresh_all)
-        self.pages = {"dashboard": self.dashboard, "playlist": self.playlist, "set": self.set_page, "results": self.results,
+        self.pages = {"dashboard": self.dashboard, "playlist": self.playlist, "set": self.set_page,
+                      "downloads": self.downloads, "results": self.results,
                       "library": self.library, "activity": self.activity, "settings": self.settings_page}
         for name in PAGES:
             self.stack.addWidget(self.pages[name])
         self.nav.currentRowChanged.connect(self._on_nav)
         self.dashboard.navigate.connect(self.goto)
         self.playlist.open_track.connect(self.open_track)
+        self.downloads.open_track.connect(self.open_track)
         self.set_page.playlist_created.connect(self.show_playlist)
-        for p in (self.playlist, self.set_page, self.results, self.library):
+        for p in (self.playlist, self.set_page, self.downloads, self.results, self.library):
             p.changed.connect(self._mark_dirty)
 
         # status bar
         sb = self.statusBar()
         self.bridge_lbl = QLabel()
+        self.dl_lbl = QLabel()
+        self.dl_lbl.linkActivated.connect(lambda _: self.goto("downloads"))
         self.queue_lbl = QLabel()
         self.queue_bar = QProgressBar()
         self.queue_bar.setFixedWidth(140)
         self.queue_bar.setFixedHeight(6)
         sb.addWidget(self.bridge_lbl)
+        sb.addPermanentWidget(self.dl_lbl)
         sb.addPermanentWidget(self.queue_lbl)
         sb.addPermanentWidget(self.queue_bar)
 
@@ -147,6 +154,14 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
         self.refresh_current()
 
+    def _show_download_counts(self):
+        rows = self.svc.downloads()
+        active = sum(r["group"] == "active" for r in rows)
+        stopped = sum(r["group"] == "stopped" for r in rows)
+        parts = ([f"{active} downloading"] if active else []) + ([f"{stopped} stopped"] if stopped else [])
+        self.dl_lbl.setText(f"<a style='color:{theme.MUTED}' href='#'>{' · '.join(parts)}</a>" if parts else "")
+        self.nav.item(PAGES.index("downloads")).setText("Downloads" + (f"  ({active})" if active else ""))
+
     # ------------------------------------------------------------ polling loop
     def tick(self):
         self._ticks += 1
@@ -172,6 +187,7 @@ class MainWindow(QMainWindow):
         self.queue_lbl.setText(f"{pend} searches pending" if pend else "Search queue idle")
         self.queue_bar.setMaximum(max(total, 1))
         self.queue_bar.setValue(total - pend if total else 0)
+        self._show_download_counts()
         page = self.stack.currentWidget()
         if changed or (self._dirty and self._ticks % 2 == 0):
             self._dirty = False
@@ -186,5 +202,7 @@ class MainWindow(QMainWindow):
                     self.results.refresh()
             elif page is self.library:
                 self.library.refresh()
-        elif page is self.dashboard and self._ticks % 3 == 0:
-            self.dashboard.refresh()
+            elif page is self.downloads:
+                self.downloads.refresh()
+        elif page in (self.dashboard, self.downloads) and self._ticks % 3 == 0:
+            page.refresh()

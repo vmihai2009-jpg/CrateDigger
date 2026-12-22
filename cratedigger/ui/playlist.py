@@ -196,7 +196,7 @@ class PlaylistPage(QWidget):
             return True
 
         self.proxy.predicate = pred
-        self.proxy.invalidateFilter()
+        self.proxy.invalidate()
         self.count.setText(f"{self.proxy.rowCount()} of {self.model.rowCount()} tracks")
 
     # ------------------------------------------------------------ actions
@@ -393,11 +393,11 @@ class PlaylistPage(QWidget):
         what = f"{n} track{'s' if n != 1 else ''}"
         if pid is not None:
             text = (f"Remove {what} from the playlist ‘{self.playlist_box.currentText().rsplit(' (', 1)[0]}’?\n\n"
-                    "Their searches stop, and tracks that are in no other playlist are deleted from CrateDigger "
-                    "with their search results. Files already downloaded or in your library are not touched.")
+                    "Tracks that are in no other playlist are deleted from CrateDigger with their search results, and "
+                    "their searches and downloads stop. Files already downloaded or in your library are not touched.")
         else:
-            text = (f"Delete {what} from CrateDigger?\n\nThey are taken off every playlist and their searches and "
-                    "results are deleted. Files already downloaded or in your library are not touched.")
+            text = (f"Delete {what} from CrateDigger?\n\nThey are taken off every playlist, their search results are "
+                    "deleted and their downloads stop. Files already downloaded or in your library are not touched.")
         if QMessageBox.question(self, "Remove tracks", text) != QMessageBox.Yes:
             return
         res = self.svc.remove_tracks([r["id"] for r in rows], pid)
@@ -405,9 +405,6 @@ class PlaylistPage(QWidget):
         self.reload_playlists()
         self.refresh()
         self.changed.emit()
-        if res["kept_downloading"]:
-            QMessageBox.information(self, "Some tracks kept", f"{res['kept_downloading']} track(s) are downloading "
-                                    "right now and were left in the list. Remove them once the download ends.")
 
     def keyPressEvent(self, e):
         if e.key() in (Qt.Key_Delete, Qt.Key_Backspace) and self.view.hasFocus():

@@ -197,3 +197,35 @@ def test_cleared_download_that_is_on_disk_is_picked_up(make, tmp_path):
     (tmp_path / "dl" / "JottaFrank - Alma.flac").write_bytes(b"12345")
     _event(svc, ev="gone", id=rid)
     assert _status(svc, tid) == "downloaded"
+
+
+# ------------------------------------------------------------------ Downloads page
+def test_cancel_and_try_another_copy(make):
+    svc = make()
+    tid, (a, b, c) = _track(svc)
+    _start(svc, a)
+    assert [r["group"] for r in svc.downloads()] == ["active"]
+    assert svc.try_another_copy(a) == b
+    assert _state(svc, a) == "cancelled" and _requests(svc, "cancel_download")[0]["username"] == "u1"
+    assert "another copy" in svc.authorization_for(b)["note"]
+    svc.cancel_download(b)
+    assert _status(svc, tid) == "review"
+    row, = svc.downloads()
+    assert row["id"] in (a, b) and row["group"] == "stopped"
+    svc.dismiss_download(row["id"])
+    assert svc.downloads() == []
+    svc.authorize(c, AUTH_BASES[2])
+    svc.request_download(c, refresh_av=False)
+    svc.db.exec("UPDATE candidates SET dl_status='File not shared.', state='abandoned' WHERE id=?", (c,))
+    assert svc.try_another_copy(c) is None
+
+
+def test_plain_download_status():
+    pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
+    from cratedigger.ui.downloads import status_text
+    r = dict(state="downloading", dl_status="Transferring", dl_percent=45, dl_place=None)
+    assert status_text(r) == "Downloading 45%"
+    assert status_text(dict(r, state="queued_download", dl_status="Queued", dl_place=7)).endswith("queue (place 7)")
+    assert status_text(dict(r, state="abandoned", dl_status="File not shared.")) == \
+        "Failed: this person no longer shares the file"
+    assert "Trying again" in status_text(dict(r, state="failed", dl_status="Connection timeout"))

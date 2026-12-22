@@ -217,7 +217,7 @@ class LibraryPage(QWidget):
         dups = self.only_dups.isChecked()
         self.proxy.predicate = lambda r: (not dups or r.get("dup")) and (
             not t or t in f"{r['artist']} {r['title']} {r['album']} {r['label']} {r['genre_folder']}".lower())
-        self.proxy.invalidateFilter()
+        self.proxy.invalidate()
         n_d = len({r["dup"] for r in self.model.rows if r.get("dup")})
         self.count.setText(f"{self.proxy.rowCount()} files" + (f" · {n_d} duplicate groups" if n_d else ""))
 

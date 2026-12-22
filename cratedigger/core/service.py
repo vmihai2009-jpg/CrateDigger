@@ -171,13 +171,10 @@ class Service:
 
     def remove_tracks(self, track_ids: list[int], playlist_id: int | None = None) -> dict:
         """Take tracks off a playlist (or, with no playlist, out of CrateDigger). A track that ends up in no
-        playlist is deleted with its searches and results. Tracks that are downloading are left alone, and files
-        already in the library or on disk are never touched. Returns {"removed", "deleted", "kept_downloading"}."""
-        busy = {r[0] for r in self.db.q(
-            f"SELECT id FROM tracks WHERE status='downloading' AND id IN ({','.join('?' * len(track_ids))})",
-            track_ids)} if track_ids else set()
-        ids = [t for t in track_ids if t not in busy]
-        removed = deleted = 0
+        playlist is deleted with its searches and results, and its download is cancelled. Files
+        already in the library or on disk are never touched. Returns {"removed", "deleted", "cancelled"}."""
+        ids = list(track_ids)
+        removed = deleted = cancelled = 0
         if ids:
             self._cancel_track_searches(ids)
             marks = ",".join("?" * len(ids))
@@ -193,10 +190,15 @@ class Service:
                     om = ",".join("?" * len(orphans))
                     if playlist_id is None:
                         removed = c.execute(f"DELETE FROM playlist_tracks WHERE track_id IN ({om})", orphans).rowcount
+                    stop = c.execute(f"SELECT * FROM candidates WHERE track_id IN ({om}) AND state IN (?,?)",
+                                     [*orphans, *DL_ACTIVE]).fetchall()
+                    for cand in stop:
+                        self._stop_transfer(cand)
+                    cancelled = len(stop)
                     deleted = c.execute(f"DELETE FROM tracks WHERE id IN ({om})", orphans).rowcount
-        log.info("Removed %d tracks from playlist %s; %d deleted; %d skipped (downloading)",
-                 removed, playlist_id, deleted, len(busy))
-        return {"removed": removed, "deleted": deleted, "kept_downloading": len(busy)}
+        log.info("Removed %d tracks from playlist %s; %d deleted; %d downloads cancelled",
+                 removed, playlist_id, deleted, cancelled)
+        return {"removed": removed, "deleted": deleted, "cancelled": cancelled}
 
     def process_bridge_events(self) -> set[int]:
         """Apply new plugin events to the DB. Returns ids of tracks that changed."""
@@ -579,6 +581,63 @@ class Service:
             return None
         log.info("Retrying track %s with %s (after %s from %s)", tid, nxt["username"], c["dl_status"], c["username"])
         return nxt["id"]
+
+    # ---------------------------------------------------------------- what the Downloads page shows and does
+    def downloads(self) -> list[dict]:
+        """One row per track with a download that was started and not dismissed: the running one, else the latest."""
+        rows = self.db.q(
+            """SELECT c.*, t.artists, t.title, t.status AS track_status,
+                      (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
+                        WHERE pt.track_id=t.id) AS playlists
+               FROM candidates c JOIN tracks t ON t.id=c.track_id
+               WHERE c.source='soulseek' AND COALESCE(c.dl_hidden, 0)=0
+                 AND c.state IN ('queued_download','downloading','failed','abandoned','cancelled','downloaded')
+               ORDER BY c.track_id, (c.state IN ('queued_download','downloading')) DESC, (c.state='failed') DESC,
+                        (c.state='downloaded') DESC, c.dl_requested_at DESC, c.dl_failed_at DESC, c.id DESC""")
+        out, seen = [], set()
+        for r in rows:
+            if r["track_id"] in seen:
+                continue
+            seen.add(r["track_id"])
+            if r["track_status"] == "in_library" and r["state"] not in DL_ACTIVE:
+                continue  # done; nothing left to follow
+            d = dict(r)
+            d["group"] = ("active" if r["state"] in (*DL_ACTIVE, "failed") else
+                          "finished" if r["state"] == "downloaded" else "stopped")
+            out.append(d)
+        return out
+
+    def cancel_download(self, cid: int) -> None:
+        c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+        if c is None or c["state"] not in (*DL_ACTIVE, "failed"):
+            return
+        self._stop_transfer(c)
+        self.db.exec("UPDATE candidates SET state='cancelled', dl_status='Cancelled' WHERE id=?", (cid,))
+        self._settle_track(c["track_id"])
+
+    def retry_same(self, cid: int) -> None:
+        """Ask the same sharer again, under the permission already recorded for this file."""
+        self.request_download(cid, refresh_av=False)
+
+    def try_another_copy(self, cid: int) -> int | None:
+        """Give up on this copy and fetch the next best one, under the same permission. None if there is no other."""
+        c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+        auth = self.authorization_for(cid)
+        if c is None or auth is None:
+            return None
+        nxt = self.best_download_candidate(c["track_id"], exclude_users={c["username"]})
+        if nxt is None:
+            return None
+        self.cancel_download(cid)
+        self.authorize(nxt["id"], auth["basis"], f"{auth['note'] or ''} [another copy instead of {c['username']}'s]".strip())
+        self.request_download(nxt["id"], refresh_av=False)
+        return nxt["id"]
+
+    def dismiss_download(self, cid: int) -> None:
+        """Take a stopped or finished download off the list. The track, its results and any file stay."""
+        tid = self.db.scalar("SELECT track_id FROM candidates WHERE id=?", (cid,))
+        self.db.exec("UPDATE candidates SET dl_hidden=1 WHERE track_id=? AND state IN ('abandoned','cancelled','downloaded')",
+                     (tid,))
 
     def retry_stale_downloads(self) -> int:
         """Retry transient failures that Nicotine+ did not recover from within the grace period."""
