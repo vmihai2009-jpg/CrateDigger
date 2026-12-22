@@ -17,7 +17,7 @@ from .db import Database, dumps, loads
 from .genres import UNSORTED, genre_folder_for
 from .matching import TrackRef, score_candidate
 from .quality import AUDIO_EXTS, assess_reported
-from .security import name_risks, scan_file, update_signatures_if_new_day
+from .security import name_risks, scan_ahead, scan_file, update_signatures_if_new_day
 from .text import base_title, build_queries, norm, path_parts
 
 log = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ DL_PROGRESS = {"Queued", "Getting status", "Transferring", "Paused", "Finished"}
 DL_TRANSIENT = {"Connection timeout", "Connection closed", "User logged off"}
 DL_RETRY_GRACE_S = 180
 DL_MAX_ATTEMPTS = 3
+SCAN_BATCH = 40         # files given to one virus scan when many are approved at once
 DL_ACTIVE = ("queued_download", "downloading")  # candidate states: Nicotine+ is working on it
 
 TRACK_STATUSES = ["new", "queued", "searching", "review", "missing", "selected", "downloading",
@@ -68,7 +69,19 @@ class Service:
         if n:
             self.db.exec("UPDATE tracks SET status='in_library' WHERE id IN (SELECT track_id FROM library)")
             log.info("Repaired %d tracks that are in the library but were not shown as such", n)
-        return n
+        lost = [r[0] for r in self.db.q(
+            "SELECT id FROM tracks WHERE status IN ('review','selected','missing','failed') AND id IN "
+            "(SELECT track_id FROM candidates WHERE state IN (?,?))", DL_ACTIVE)]
+        for tid in lost:
+            self._follow_download(tid)
+        if lost:
+            log.info("Repaired %d tracks with a running download that were not shown as downloading", len(lost))
+        return n + len(lost)
+
+    def _follow_download(self, track_id: int) -> None:
+        """A download is running, so the track must not ask the user to choose a copy."""
+        self.db.exec("UPDATE tracks SET status='downloading' WHERE id=? AND status IN "
+                     "('review','selected','missing','failed')", (track_id,))
 
     # ================================================================ import
     def import_csv(self, path: str | Path, name: str | None = None, reuse_playlist: bool = True) -> ImportResult:
@@ -477,6 +490,11 @@ class Service:
         for code, key in ((0, "bitrate"), (1, "duration_s"), (2, "vbr"), (4, "sample_rate"), (5, "bit_depth")):
             if c[key] is not None:
                 attrs[str(code)] = int(c[key])
+        if c["dl_status"]:  # asked for before: Nicotine+ ignores a request for a file that is still on its list
+            self._stop_transfer(c)
+        if c["local_path"]:  # the file from last time is gone: check the new one from scratch
+            self.db.exec("DELETE FROM local_files WHERE path=?", (c["local_path"],))
+            self.db.exec("UPDATE candidates SET local_path=NULL WHERE id=?", (cid,))
         rid = f"d{cid}_{uuid.uuid4().hex[:8]}"
         self.bridge.download(c["username"], c["path"], c["size"] or 0, attrs,
                              {"basis": auth["basis"], "note": auth["note"]}, request_id=rid)
@@ -566,6 +584,7 @@ class Service:
                 state = "downloading" if status == "Transferring" else "queued_download"
                 self.db.exec("UPDATE candidates SET state=?, dl_status=?, dl_percent=?, dl_place=?, dl_failed_at=NULL "
                              "WHERE id=?", (state, status, ev.get("percent"), ev.get("place"), cid))
+                self._follow_download(c["track_id"])
         elif kind == "finished":
             self._download_finished(c, ev.get("real_path"))
         elif kind == "gone":  # not in Nicotine+ any more: it may have finished while we were not looking
@@ -620,7 +639,7 @@ class Service:
                       (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
                         WHERE pt.track_id=t.id) AS playlists
                FROM candidates c JOIN tracks t ON t.id=c.track_id
-               WHERE c.source='soulseek' AND COALESCE(c.dl_hidden, 0)=0
+               WHERE c.source='soulseek' AND (COALESCE(c.dl_hidden, 0)=0 OR c.state IN ('queued_download','downloading'))
                  AND c.state IN ('queued_download','downloading','failed','abandoned','cancelled','downloaded')
                ORDER BY c.track_id, (c.state IN ('queued_download','downloading')) DESC, (c.state='failed') DESC,
                         (c.state='downloaded') DESC, c.dl_requested_at DESC, c.dl_failed_at DESC, c.id DESC""")
@@ -901,10 +920,24 @@ class Service:
                WHERE c.local_path IS NOT NULL AND t.status!='in_library' AND c.state!='rejected'
                  AND (c.state='downloaded' OR c.source='local')""") or 0
 
+    def _scan_ahead(self, cids: list[int]):
+        """One virus scan for all of these files that need one."""
+        paths = []
+        for cid in cids:
+            path = self.db.scalar("SELECT local_path FROM candidates WHERE id=?", (cid,))
+            if not path or not Path(path).is_file():
+                continue
+            lf = self.local_file_for_candidate(cid)
+            if lf is None or lf["path"] != path or not lib.scanned_recently(lf, Path(path)):
+                paths.append(path)
+        scan_ahead(paths)
+
     def approve_pending(self, cids: list[int], progress: Callable[[int, int, str], None] | None = None,
                         min_score: int = 85, strict: bool = True, allow_duplicate: bool = False,
-                        cancelled: Callable[[], bool] | None = None) -> dict:
+                        cancelled: Callable[[], bool] | None = None, ahead: list[int] | None = None) -> dict:
         """Check and approve waiting files into the library.
+
+        ahead: files whose approval comes right after this one; they are virus-scanned in the same go.
 
         strict ("approve all that pass"): only files that pass the virus scan and the quality check, and clearly
         match their track, are approved; the rest are left for manual review.
@@ -924,6 +957,8 @@ class Service:
             name = f"{lib.display_artist(c['artists'])} - {c['ttitle']}"
             if progress:
                 progress(i, len(cids), name)
+            if i % SCAN_BATCH == 0:
+                self._scan_ahead(cids[i:i + SCAN_BATCH] + (ahead or [])[:SCAN_BATCH])
             checked += 1
             if c["tstatus"] == "in_library" and not allow_duplicate:
                 if not strict:

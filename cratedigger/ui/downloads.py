@@ -161,6 +161,15 @@ class DownloadsPage(QWidget):
         self.notice.setText(f"<span style='color:{theme.WARN}'>Nothing can download right now.</span> {st.message}.")
         self.apply_filter()
 
+    def show_track(self, track_id: int):
+        self.show_box.setCurrentIndex(0)
+        self.refresh()
+        for i, r in enumerate(self.model.rows):
+            if r["track_id"] == track_id:
+                idx = self.proxy.mapFromSource(self.model.index(i, 0))
+                self.view.selectRow(idx.row())
+                self.view.scrollTo(idx)
+
     def apply_filter(self):
         groups = self.show_box.currentData()
         self.proxy.predicate = lambda r: r["group"] in groups

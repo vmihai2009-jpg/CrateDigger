@@ -33,7 +33,7 @@ import urllib.request
 from pynicotine.events import events
 from pynicotine.pluginsystem import BasePlugin
 
-PLUGIN_VERSION = "0.3.0"
+PLUGIN_VERSION = "0.3.1"
 BRIDGE_DIR = os.path.join(os.path.expanduser("~"), "Library", "Application Support", "CrateDigger", "bridge")
 REQ_DIR = os.path.join(BRIDGE_DIR, "requests")
 RES_DIR = os.path.join(BRIDGE_DIR, "results")
@@ -424,7 +424,7 @@ class Plugin(BasePlugin):
         self.downloads.pop(key, None)
         self.pending_downloads = [r for r in self.pending_downloads if (r.get("username"), r.get("path")) != key]
         t = self._transfer_index().get(key)
-        if t is None or str(t.status) == "Finished":
+        if t is None or (str(t.status) == "Finished" and self._finished_path(t)):
             return
         try:
             self.core.downloads.clear_downloads([t])

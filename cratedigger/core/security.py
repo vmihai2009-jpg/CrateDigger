@@ -17,6 +17,7 @@ reported it clean. If ClamAV is not installed the file is "unscanned" and cannot
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -174,6 +175,57 @@ def clamav_scan(path: Path, info: EngineInfo) -> tuple[str, str]:
     return "error", f"ClamAV error: {out[-300:]}"
 
 
+# Starting clamscan takes many seconds because it loads all virus definitions first, so a batch of files is given to
+# one run. Its answers are kept for a short while, only for files that were clean and have not changed since.
+_BATCH_SECONDS = 1800
+_batch_clean: dict[str, tuple[tuple, float, str]] = {}
+
+
+def _identity(path: Path) -> tuple:
+    st = path.lstat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def scan_ahead(paths: list[Path | str]) -> int:
+    """Virus-scan several files in one run, so that scan_file() can use the answers. Returns how many were clean.
+
+    A file only counts when ClamAV names it and says OK. Anything else (infected, error, no answer) is left to
+    scan_file(), which scans that file again by itself."""
+    info = engine_info()
+    now = time.time()
+    for key in [k for k, v in _batch_clean.items() if now - v[1] > _BATCH_SECONDS]:
+        _batch_clean.pop(key, None)
+    before = {}
+    for p in {str(Path(p)) for p in paths}:
+        # a line break in a name could imitate an answer about another file
+        if os.path.isabs(p) and p.isprintable() and not os.path.islink(p) and os.path.isfile(p):
+            before[p] = _identity(Path(p))
+    if not info.available or len(before) < 2:
+        return 0
+    args = [info.engine, "--no-summary", "--fdpass" if info.daemon else "--stdout", *before]
+    try:
+        out = subprocess.run(args, capture_output=True, text=True, errors="replace", timeout=1800).stdout
+    except (OSError, subprocess.SubprocessError) as e:
+        log.warning("batch virus scan failed, scanning one by one: %s", e)
+        return 0
+    lines = out.splitlines()
+    clean = 0
+    for p, ident in before.items():
+        if [x for x in lines if x.startswith(p + ": ")] == [p + ": OK"]:
+            _batch_clean[p] = (ident, now, f"ClamAV {info.version} db {info.db_version}: OK")
+            clean += 1
+    log.info("batch virus scan: %d of %d clean", clean, len(before))
+    return clean
+
+
+def _batch_answer(path: Path) -> tuple[str, str] | None:
+    hit = _batch_clean.get(str(path))
+    if hit and time.time() - hit[1] < _BATCH_SECONDS and hit[1] > definitions_changed_at() \
+            and hit[0] == _identity(path):
+        return "clean", hit[2]
+    return None
+
+
 # --------------------------------------------------------------------------- file scan
 @dataclass
 class ScanResult:
@@ -229,7 +281,7 @@ def scan_file(path: Path | str) -> ScanResult:
         return ScanResult("error", [f"cannot read file: {e}"])
     info = engine_info()
     if info.available:
-        status, detail = clamav_scan(path, info)
+        status, detail = _batch_answer(path) or clamav_scan(path, info)
         r.engine = detail
         if status == "infected":
             r.threats.insert(0, detail)

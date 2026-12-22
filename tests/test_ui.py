@@ -147,6 +147,82 @@ def test_review_approve_all_and_infected(win, files):
     assert "infected" in page.result.text()
 
 
+def test_review_approve_every(win, files, monkeypatch):
+    """One button for the whole list, warnings included, with one virus scan for all of it."""
+    from cratedigger.core import service
+    page, svc = win.review, win.svc
+    batches = []
+    monkeypatch.setattr(service, "scan_ahead", batches.append)
+    assert page.b_every.text() == "Approve all 4"
+    page.b_every.click()
+    files()
+    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 3 and "infected" in page.result.text()
+    assert len(batches) == 1 and len(batches[0]) == 4
+    page.undo()
+    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 0 and page.tproxy.rowCount() == 4
+
+
+def test_review_listening_goes_on(win, files, app, monkeypatch):
+    import subprocess
+    from cratedigger.ui import review
+    page, cuts, players = win.review, [], []
+
+    def until(ok):
+        for _ in range(400):
+            if ok():
+                return
+            app.processEvents()
+            QtCore.QThread.msleep(5)
+        raise AssertionError("waited too long")
+
+    def cut(path, start, out):
+        cuts.append((os.path.basename(path), round(start)))
+        open(out, "w").close()
+        return out
+    real = subprocess.Popen
+    monkeypatch.setattr(review, "cut_clip", cut)
+
+    def popen(args, **k):
+        if not str(args[0]).endswith("afplay"):
+            return real(args, **k)
+        players.append(real(["sleep", "30"]))
+        return players[-1]
+    monkeypatch.setattr(review.subprocess, "Popen", popen)
+    _press(win, Qt.Key_Space)
+    until(lambda: len(players) == 1)
+    assert cuts == [("s1.flac", 100)] and page.b_play.text() == "■ Stop"
+    _press(win, Qt.Key_Right)
+    until(lambda: len(players) == 2)
+    assert cuts[-1] == ("s1.flac", 130) and players[0].poll() is not None
+    _press(win, Qt.Key_A)                      # approve: the next song starts
+    until(lambda: len(players) == 3)
+    assert cuts[-1] == ("s2.flac", 100) and players[1].poll() is not None
+    _press(win, Qt.Key_R)
+    until(lambda: len(players) == 4)
+    assert cuts[-1] == ("s3.flac", 100)
+    _press(win, Qt.Key_Space)                  # stop, and approving now stays silent
+    assert players[3].poll() is not None and page.b_play.text() == "▶ Play"
+    _press(win, Qt.Key_A)
+    files()
+    assert len(players) == 4
+    _press(win, Qt.Key_Space)
+    until(lambda: len(players) == 5)
+    players[4].terminate()                     # the clip ends by itself
+    until(lambda: page.b_play.text() == "▶ Play")
+    assert not os.listdir(page._clips.name)
+
+
+def test_cut_clip(tmp_path):
+    import subprocess
+    from cratedigger.ui.review import cut_clip
+    song = tmp_path / "s.flac"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=9", str(song)], check=True)
+    out = cut_clip(str(song), 3, str(tmp_path / "c.wav"))
+    assert abs(os.path.getsize(out) / (44100 * 4) - 6) < 0.1
+    with pytest.raises(RuntimeError):
+        cut_clip(str(tmp_path / "none.flac"), 0, str(tmp_path / "d.wav"))
+
+
 def test_review_keys(win, files, app):
     _press(win, Qt.Key_R)
     assert win.svc.db.scalar("SELECT state FROM candidates WHERE id=1") == "rejected"
@@ -344,3 +420,22 @@ def test_virus_update_can_be_skipped(win, app, monkeypatch):
     QtCore.QThreadPool.globalInstance().waitForDone(5000)
     app.processEvents()
     assert ran == [1]  # not a second time when the update finishes
+
+
+def test_download_button_always_leads_somewhere(win):
+    page, svc = win.review, win.svc
+
+    def button(state):
+        svc.db.exec("UPDATE candidates SET state=? WHERE id=1", (state,))
+        win.goto("review")
+        page.set_scope("all")
+        page.show_track(1)
+        page.cview.selectRow([r["id"] for r in page.cmodel.rows].index(1))
+        return page.b_dl.text() if page.b_dl.isEnabled() and not page.b_dl.isHidden() else None
+    assert button("new") == "Download this copy…"
+    assert button("abandoned") == "Download this copy…"
+    assert button("downloaded") == "Download again…"  # the file is gone
+    assert button("queued_download") == "See in Downloads"
+    page.b_dl.click()
+    assert win.stack.currentWidget() is win.downloads
+    assert [r["track_id"] for r in win.downloads._rows()] == [1]

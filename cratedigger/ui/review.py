@@ -3,15 +3,19 @@ from __future__ import annotations
 
 import html
 import logging
+import shutil
 import subprocess
+import tempfile
+import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QInputDialog, QLabel,
                                QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QTextBrowser,
                                QVBoxLayout, QWidget)
 
+from ..core.audio_analysis import FFMPEG
 from ..core.db import loads
 from ..core.service import AUTH_BASES
 from ..core.text import path_parts
@@ -21,6 +25,17 @@ from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, n
 from .playlist import STATUS_COLORS as TRACK_COLORS, plain_status, status_key, track_rows
 
 log = logging.getLogger(__name__)
+LISTEN_S = 90   # seconds played before it stops by itself
+SKIP_S = 30     # what the arrow keys jump
+
+
+def cut_clip(path: str, start: float, out: str) -> str:
+    """Write the part of the song from `start` on as a plain WAV, which the Mac's own player can play at once."""
+    p = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-y", "-ss", f"{start:.1f}", "-i", path, "-t", str(LISTEN_S),
+                        "-vn", "-ac", "2", "-ar", "44100", "-f", "wav", out], capture_output=True, text=True, timeout=60)
+    if p.returncode != 0:
+        raise RuntimeError(p.stderr[-300:] or "ffmpeg could not read this file")
+    return out
 
 
 def _quality(r):
@@ -190,6 +205,7 @@ EMPTY = {
 
 class ReviewPage(QWidget):
     changed = Signal()
+    show_download = Signal(int)
 
     def __init__(self, svc, parent=None):
         super().__init__(parent)
@@ -204,6 +220,9 @@ class ReviewPage(QWidget):
         self._undo: list[tuple[str, str, list]] = []    # (what, text, data), latest last
         self._player: subprocess.Popen | None = None
         self._playing = ""
+        self._play_from = self._play_began = 0.0    # where in the song it started, and when
+        self._play_ask = 0                          # the latest request to play; older ones are dropped
+        self._clips = tempfile.TemporaryDirectory(prefix="cratedigger-listen-")
         self._rescored = False
         self.workers = []
         lay = QVBoxLayout(self)
@@ -235,11 +254,16 @@ class ReviewPage(QWidget):
         self.b_stop.clicked.connect(self.stop)
         self.b_undo = QPushButton("Undo")
         self.b_undo.clicked.connect(self.undo)
-        self.b_all = QPushButton("Approve all that pass")
+        self.b_every = QPushButton("Approve all")
+        self.b_every.setObjectName("primary")
+        self.b_every.setToolTip("Add every file in this list, also those with warnings or a weak match. Only files that "
+                                "fail the virus scan or are already in your library stay out. Undo takes them all back")
+        self.b_every.clicked.connect(lambda: self.approve_every())
+        self.b_all = QPushButton("Approve only those that pass")
         self.b_all.setToolTip("Add every file that is virus-free, has no quality warnings and clearly matches its track "
                               "(85 or more). The rest stay here for you to decide")
         self.b_all.clicked.connect(lambda: self.approve_all())
-        lay.addWidget(hbox(self.b_all, self.progress, self.b_stop, self.result, self.b_undo, None))
+        lay.addWidget(hbox(self.b_every, self.b_all, self.progress, self.b_stop, self.result, self.b_undo, None))
 
         split = self.split = QSplitter(Qt.Horizontal)
         left = QWidget()
@@ -275,7 +299,7 @@ class ReviewPage(QWidget):
             if primary:
                 b.setObjectName("primary")
             return b
-        self.b_play = button("▶ Play", "Play the file (Space)", self.preview_file)
+        self.b_play = button("▶ Play", "Listen, starting a third into the song (Space). ← and → jump 30 seconds", self.preview_file)
         self.b_approve = button("Approve", "Add to your library, even with warnings: you decide (A or Return). "
                                 "The file is virus-scanned first", self.approve, True)
         self.b_dl = button("Download this copy…", "Fetch the selected copy (Return)", self.download, True)
@@ -303,12 +327,14 @@ class ReviewPage(QWidget):
         split.addWidget(right)
         split.setSizes([480, 860])
         lay.addWidget(split, 1)
-        hint = QLabel("Keys: Space plays, A or Return approves, R or Delete rejects, ↑ ↓ move.")
+        hint = QLabel("Keys: Space plays or stops, ← → jump 30 seconds, A or Return approves, R or Delete rejects, "
+                      "↑ ↓ move. Decide while a song plays and the next one starts.")
         hint.setObjectName("muted")
         lay.addWidget(hint)
 
         for keys, fn in ((("Space",), self.preview_file), (("A",), self.approve), (("Return", "Enter"), self._main_action),
-                         (("R", "Delete", "Backspace"), self.reject)):
+                         (("R", "Delete", "Backspace"), self.reject),
+                         (("Left",), lambda: self.skip(-SKIP_S)), (("Right",), lambda: self.skip(SKIP_S))):
             for k in keys:
                 QShortcut(QKeySequence(k), self, activated=lambda f=fn: f(),
                           context=Qt.WidgetWithChildrenShortcut)
@@ -360,8 +386,10 @@ class ReviewPage(QWidget):
         self.empty.setVisible(not shown)
         self.empty.setText(EMPTY[self._scope])
         self._reselect_track()
-        self.b_all.setVisible(self._scope == "files")
-        self.b_all.setEnabled(bool(shown) and not self._running)
+        for b in (self.b_every, self.b_all):
+            b.setVisible(self._scope == "files")
+            b.setEnabled(bool(shown) and not self._running)
+        self.b_every.setText(f"Approve all {len(shown)}" if len(shown) > 1 else "Approve all")
         self.load_candidates()
 
     def show_track(self, track_id: int):
@@ -525,8 +553,10 @@ class ReviewPage(QWidget):
         self.b_reject.setText(f"Reject {n} files" if n > 1 else "Reject")
         self.b_approve.setVisible(bool(files))
         self.b_dl.setVisible(not files)
-        self.b_dl.setEnabled(not many and c is not None and c["source"] == "soulseek" and c["state"] not in
-                             ("queued_download", "downloading", "downloaded"))
+        state = c["state"] if c else ""
+        self.b_dl.setText("See in Downloads" if state in ("queued_download", "downloading") else
+                          "Download again…" if state == "downloaded" else "Download this copy…")
+        self.b_dl.setEnabled(not many and c is not None and c["source"] == "soulseek")
         self.b_reject.setEnabled(bool(files) if many else c is not None)
         self.b_play.setEnabled(not many and bool(files))
         self.b_research.setEnabled(self.track_id is not None)
@@ -542,11 +572,23 @@ class ReviewPage(QWidget):
     def approve(self):
         cids = self._targets()
         if cids:
+            listening = self.listening()
+            self._stop_playing()
             self._queue(cids, strict=False)
+            if listening:
+                self.play()
 
     @needs_fresh_av
     def approve_all(self):
         self._queue([r["file"]["cid"] for r in self.tmodel.rows if r["file"]], strict=True)
+
+    @needs_fresh_av
+    def approve_every(self):
+        """Everything in the list, warnings included: the same as selecting all of it and pressing Approve."""
+        cids = [r["file"]["cid"] for r in self.tmodel.rows if r["file"]]
+        if cids:
+            self._stop_playing()
+            self._queue(cids, strict=False)
 
     def _queue(self, cids: list[int], **kw):
         """Approvals run one after another in the background, so the next track can be judged at once."""
@@ -605,7 +647,8 @@ class ReviewPage(QWidget):
 
         self._show_result()
         self.workers = [run_bg(self.svc.approve_pending, cids, on_done=done, on_fail=fail, on_progress=prog,
-                               cancelled=lambda: self._stop, **kw)]
+                               cancelled=lambda: self._stop,
+                               ahead=[cid for later, _ in self._jobs[1:] for cid in later], **kw)]
 
     def stop(self):
         self._stop = True
@@ -625,6 +668,7 @@ class ReviewPage(QWidget):
         cids = self._targets() if len(rows) > 1 else [c["id"] for c in selected_rows(self.cview, self.cproxy)]
         if not cids:
             return
+        listening = self.listening()
         self._stop_playing()
         before = self.svc.reject(cids)
         if not before:
@@ -633,6 +677,8 @@ class ReviewPage(QWidget):
         self.cview.clearSelection()
         self._show_result()
         self.refresh()
+        if listening:
+            self.play()
         self.changed.emit()
 
     def undo(self):
@@ -654,11 +700,17 @@ class ReviewPage(QWidget):
         self.refresh()
         self.changed.emit()
 
-    @needs_fresh_av
     def download(self):
         c = self._cand()
         if not c:
             return
+        if c["state"] in ("queued_download", "downloading"):
+            self.show_download.emit(c["track_id"])
+        else:
+            self._download(c)
+
+    @needs_fresh_av
+    def _download(self, c):
         t = self.svc.db.one("SELECT * FROM tracks WHERE id=?", (c["track_id"],))
         st = self.svc.bridge.status()
         if not st.logged_in:
@@ -736,24 +788,79 @@ class ReviewPage(QWidget):
             subprocess.Popen(["open", t["spotify_uri"]]) if Path("/Applications/Spotify.app").exists() \
                 else open_path(spotify_url(t["spotify_uri"]))
 
-    def _stop_playing(self) -> str:
-        """Close the player this page opened. Returns the file it was playing."""
-        was, self._playing = self._playing, ""
-        if self._player is None or self._player.poll() is not None:
-            self._player = None
-            return ""
-        self._player.terminate()
-        self._player.wait(2)
+    def _stop_playing(self):
+        """Close the player this page opened."""
+        self._play_ask += 1
+        self.b_play.setText("▶ Play")
+        self._playing = ""
+        if self._player is not None and self._player.poll() is None:
+            self._player.terminate()
+            self._player.wait(2)
         self._player = None
-        return was
+
+    def listening(self) -> bool:
+        return bool(self._playing) and (self._player is None or self._player.poll() is None)
 
     def preview_file(self):
+        """Space: play the selected file, or stop if it is the one playing."""
+        path = self._play_path()
+        if self.listening() and self._playing == path:
+            self._stop_playing()
+        elif path:
+            self.play()
+
+    def _play_path(self) -> str:
         c = self._cand()
-        path = c["local_path"] if c and self._targets() else ""
-        if self._stop_playing() == path or not path:
-            return  # pressing it again stops
-        self._player = subprocess.Popen(["qlmanage", "-p", path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        self._playing = path
+        return c["local_path"] if c and self._targets() else ""
+
+    def play(self, start: float | None = None):
+        """Play the selected file without opening a window, from a third in unless told where."""
+        self._stop_playing()
+        path, c = self._play_path(), self._cand()
+        if not path:
+            return
+        if start is None:
+            lf = self.svc.local_file_for_candidate(c["id"])
+            start = ((lf["duration_s"] if lf else None) or c["duration_s"] or 0) / 3
+        self._playing, self._play_from, self._play_began = path, start, time.monotonic()
+        self.b_play.setText("■ Stop")
+        ask = self._play_ask
+        clip = str(Path(self._clips.name) / f"{ask}.wav")
+
+        def ready(_):
+            if ask != self._play_ask:   # stopped or moved on meanwhile
+                Path(clip).unlink(missing_ok=True)
+                return
+            self._launch([shutil.which("afplay") or "/usr/bin/afplay", clip])
+            self._play_began = time.monotonic()
+            self._watch(ask, clip)
+
+        def fail(msg):
+            log.warning("no clip of %s: %s", path, msg)
+            if ask == self._play_ask:   # let macOS try with its own preview window
+                self._launch(["qlmanage", "-p", path])
+                self._watch(ask, clip)
+        run_bg(cut_clip, path, start, clip, on_done=ready, on_fail=fail)
+
+    def _launch(self, args: list[str]):
+        try:
+            self._player = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            log.warning("cannot play: %s", e)
+            self._stop_playing()
+
+    def _watch(self, ask: int, clip: str):
+        """Put the button back when the player ends by itself, and throw the clip away."""
+        if ask == self._play_ask and self.listening():
+            QTimer.singleShot(300, self, lambda: self._watch(ask, clip))
+            return
+        Path(clip).unlink(missing_ok=True)
+        if ask == self._play_ask:
+            self._stop_playing()
+
+    def skip(self, seconds: float):
+        if self.listening() and self._playing == self._play_path():
+            self.play(max(0.0, self._play_from + time.monotonic() - self._play_began + seconds))
 
     def hideEvent(self, e):
         self._stop_playing()
