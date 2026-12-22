@@ -72,6 +72,7 @@ class MainWindow(QMainWindow):
         self.playlist.open_track.connect(self.open_track)
         self.playlist.navigate.connect(self.goto)
         self.downloads.open_track.connect(self.open_track)
+        self.review.show_download.connect(self.open_download)
         self.set_page.playlist_created.connect(self.show_playlist)
         self.set_page.back.connect(lambda: self.goto("playlist"))
         for p in (self.playlist, self.set_page, self.downloads, self.review, self.library):
@@ -132,6 +133,10 @@ class MainWindow(QMainWindow):
     def open_track(self, track_id: int):
         self.goto("review")
         self.review.show_track(track_id)
+
+    def open_download(self, track_id: int):
+        self.goto("downloads")
+        self.downloads.show_track(track_id)
 
     def show_playlist(self, playlist_id: int):
         self.playlist.show_playlist(playlist_id)

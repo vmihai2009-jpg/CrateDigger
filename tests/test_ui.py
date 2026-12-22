@@ -344,3 +344,22 @@ def test_virus_update_can_be_skipped(win, app, monkeypatch):
     QtCore.QThreadPool.globalInstance().waitForDone(5000)
     app.processEvents()
     assert ran == [1]  # not a second time when the update finishes
+
+
+def test_download_button_always_leads_somewhere(win):
+    page, svc = win.review, win.svc
+
+    def button(state):
+        svc.db.exec("UPDATE candidates SET state=? WHERE id=1", (state,))
+        win.goto("review")
+        page.set_scope("all")
+        page.show_track(1)
+        page.cview.selectRow([r["id"] for r in page.cmodel.rows].index(1))
+        return page.b_dl.text() if page.b_dl.isEnabled() and not page.b_dl.isHidden() else None
+    assert button("new") == "Download this copy…"
+    assert button("abandoned") == "Download this copy…"
+    assert button("downloaded") == "Download again…"  # the file is gone
+    assert button("queued_download") == "See in Downloads"
+    page.b_dl.click()
+    assert win.stack.currentWidget() is win.downloads
+    assert [r["track_id"] for r in win.downloads._rows()] == [1]

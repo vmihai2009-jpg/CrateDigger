@@ -68,7 +68,19 @@ class Service:
         if n:
             self.db.exec("UPDATE tracks SET status='in_library' WHERE id IN (SELECT track_id FROM library)")
             log.info("Repaired %d tracks that are in the library but were not shown as such", n)
-        return n
+        lost = [r[0] for r in self.db.q(
+            "SELECT id FROM tracks WHERE status IN ('review','selected','missing','failed') AND id IN "
+            "(SELECT track_id FROM candidates WHERE state IN (?,?))", DL_ACTIVE)]
+        for tid in lost:
+            self._follow_download(tid)
+        if lost:
+            log.info("Repaired %d tracks with a running download that were not shown as downloading", len(lost))
+        return n + len(lost)
+
+    def _follow_download(self, track_id: int) -> None:
+        """A download is running, so the track must not ask the user to choose a copy."""
+        self.db.exec("UPDATE tracks SET status='downloading' WHERE id=? AND status IN "
+                     "('review','selected','missing','failed')", (track_id,))
 
     # ================================================================ import
     def import_csv(self, path: str | Path, name: str | None = None, reuse_playlist: bool = True) -> ImportResult:
@@ -477,6 +489,11 @@ class Service:
         for code, key in ((0, "bitrate"), (1, "duration_s"), (2, "vbr"), (4, "sample_rate"), (5, "bit_depth")):
             if c[key] is not None:
                 attrs[str(code)] = int(c[key])
+        if c["dl_status"]:  # asked for before: Nicotine+ ignores a request for a file that is still on its list
+            self._stop_transfer(c)
+        if c["local_path"]:  # the file from last time is gone: check the new one from scratch
+            self.db.exec("DELETE FROM local_files WHERE path=?", (c["local_path"],))
+            self.db.exec("UPDATE candidates SET local_path=NULL WHERE id=?", (cid,))
         rid = f"d{cid}_{uuid.uuid4().hex[:8]}"
         self.bridge.download(c["username"], c["path"], c["size"] or 0, attrs,
                              {"basis": auth["basis"], "note": auth["note"]}, request_id=rid)
@@ -566,6 +583,7 @@ class Service:
                 state = "downloading" if status == "Transferring" else "queued_download"
                 self.db.exec("UPDATE candidates SET state=?, dl_status=?, dl_percent=?, dl_place=?, dl_failed_at=NULL "
                              "WHERE id=?", (state, status, ev.get("percent"), ev.get("place"), cid))
+                self._follow_download(c["track_id"])
         elif kind == "finished":
             self._download_finished(c, ev.get("real_path"))
         elif kind == "gone":  # not in Nicotine+ any more: it may have finished while we were not looking
@@ -620,7 +638,7 @@ class Service:
                       (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
                         WHERE pt.track_id=t.id) AS playlists
                FROM candidates c JOIN tracks t ON t.id=c.track_id
-               WHERE c.source='soulseek' AND COALESCE(c.dl_hidden, 0)=0
+               WHERE c.source='soulseek' AND (COALESCE(c.dl_hidden, 0)=0 OR c.state IN ('queued_download','downloading'))
                  AND c.state IN ('queued_download','downloading','failed','abandoned','cancelled','downloaded')
                ORDER BY c.track_id, (c.state IN ('queued_download','downloading')) DESC, (c.state='failed') DESC,
                         (c.state='downloaded') DESC, c.dl_requested_at DESC, c.dl_failed_at DESC, c.id DESC""")

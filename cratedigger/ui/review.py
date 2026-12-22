@@ -190,6 +190,7 @@ EMPTY = {
 
 class ReviewPage(QWidget):
     changed = Signal()
+    show_download = Signal(int)
 
     def __init__(self, svc, parent=None):
         super().__init__(parent)
@@ -525,8 +526,10 @@ class ReviewPage(QWidget):
         self.b_reject.setText(f"Reject {n} files" if n > 1 else "Reject")
         self.b_approve.setVisible(bool(files))
         self.b_dl.setVisible(not files)
-        self.b_dl.setEnabled(not many and c is not None and c["source"] == "soulseek" and c["state"] not in
-                             ("queued_download", "downloading", "downloaded"))
+        state = c["state"] if c else ""
+        self.b_dl.setText("See in Downloads" if state in ("queued_download", "downloading") else
+                          "Download again…" if state == "downloaded" else "Download this copy…")
+        self.b_dl.setEnabled(not many and c is not None and c["source"] == "soulseek")
         self.b_reject.setEnabled(bool(files) if many else c is not None)
         self.b_play.setEnabled(not many and bool(files))
         self.b_research.setEnabled(self.track_id is not None)
@@ -654,11 +657,17 @@ class ReviewPage(QWidget):
         self.refresh()
         self.changed.emit()
 
-    @needs_fresh_av
     def download(self):
         c = self._cand()
         if not c:
             return
+        if c["state"] in ("queued_download", "downloading"):
+            self.show_download.emit(c["track_id"])
+        else:
+            self._download(c)
+
+    @needs_fresh_av
+    def _download(self, c):
         t = self.svc.db.one("SELECT * FROM tracks WHERE id=?", (c["track_id"],))
         st = self.svc.bridge.status()
         if not st.logged_in:

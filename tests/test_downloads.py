@@ -229,3 +229,46 @@ def test_plain_download_status():
     assert status_text(dict(r, state="abandoned", dl_status="File not shared.")) == \
         "Failed: this person no longer shares the file"
     assert "Trying again" in status_text(dict(r, state="failed", dl_status="Connection timeout"))
+
+
+# ------------------------------------------------------------------ a download the track had lost sight of (before 0.5.1)
+def test_track_follows_its_running_download(make):
+    """0.4.5 could leave a copy queued while its track said 'choose a copy': nothing could be chosen then."""
+    svc = make()
+    tid, (a, b, c) = _track(svc)
+    _start(svc, a)
+    svc.db.exec("UPDATE tracks SET status='review' WHERE id=?", (tid,))
+    assert svc.repair_statuses() == 1 and _status(svc, tid) == "downloading"
+    svc.db.exec("UPDATE tracks SET status='review' WHERE id=?", (tid,))
+    rid = svc.db.scalar("SELECT dl_request_id FROM candidates WHERE id=?", (a,))
+    svc._download_event({"ev": "status", "id": rid, "status": "Queued", "place": 8})
+    assert _status(svc, tid) == "downloading"
+    svc.cancel_download(a)  # and it can be let go
+    assert _status(svc, tid) == "review" and svc.best_download_candidate(tid) is not None
+
+
+@pytest.mark.skipif(not nh.available(), reason="Nicotine+.app not installed")
+def test_asking_again_really_asks_again(make):
+    """Nicotine+ ignores a request for a file it already lists, so the old entry has to go first."""
+    svc = make()
+    svc.bridge.install_plugin()
+    plugin, *_ = nh.load_plugin(svc.bridge.dir)
+    core = plugin.core
+    tid, (a,) = _track(svc, users=("u",))
+    key = ("u", svc.db.scalar("SELECT path FROM candidates WHERE id=?", (a,)))
+
+    def ask():
+        _start(svc, a)
+        plugin._tick()
+        svc.process_bridge_events()
+        return len(core.enqueued), svc.db.scalar("SELECT state FROM candidates WHERE id=?", (a,))
+    assert ask() == (1, "queued_download")
+    core.downloads.transfers[key].status = "File not shared."
+    plugin._tick()
+    svc.process_bridge_events()
+    assert svc.db.scalar("SELECT state FROM candidates WHERE id=?", (a,)) == "abandoned"
+    assert ask() == (2, "queued_download")
+    core.downloads.transfers[key].status = "Finished"      # finished, and then the file was deleted
+    svc.db.exec("UPDATE candidates SET state='downloaded', local_path='/gone.flac' WHERE id=?", (a,))
+    assert ask() == (3, "queued_download")
+    plugin.unloaded_notification()
