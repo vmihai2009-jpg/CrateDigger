@@ -61,7 +61,7 @@ def main(argv: list[str] | None = None) -> int:
                 tid = svc.db.scalar("SELECT track_id FROM candidates ORDER BY score DESC LIMIT 1")
                 if tid:
                     win.open_track(tid)
-                    win.results.cview.selectRow(0)
+                    win.review.cview.selectRow(0)
             QTimer.singleShot(700, lambda: (win.grab().save(out), app.quit()))
 
         QTimer.singleShot(1200, shoot)

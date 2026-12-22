@@ -24,6 +24,10 @@ class LibraryError(Exception):
     pass
 
 
+class DuplicateError(LibraryError):
+    """The track is in the library already."""
+
+
 class SecurityBlocked(LibraryError):
     """Raised when a file has not passed the mandatory virus/malware scan. Never overridable."""
 
@@ -163,7 +167,7 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
     dups = find_duplicates_for(db, sha1=lf["sha1"], isrc=tr["isrc"], track_id=tr["id"],
                                artist=tr["artists"], title=tr["title"])
     if dups and not allow_duplicate:
-        raise LibraryError("already in library: " + "; ".join(d["library_path"] for d in dups))
+        raise DuplicateError("already in library: " + "; ".join(d["library_path"] for d in dups))
 
     root = Path(settings.library_root).expanduser()
     folder = genre_folder or tr["genre_folder"] or "Unsorted"
@@ -297,4 +301,4 @@ def remove_entry(db: Database, settings, library_id: int, delete_copy: bool = Fa
 
 
 __all__ = ["approve", "update_entry", "remove_entry", "duplicate_groups", "find_duplicates_for", "write_tags",
-           "LibraryError", "camelot"]
+           "LibraryError", "DuplicateError", "camelot"]

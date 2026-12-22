@@ -46,6 +46,7 @@ QPushButton#primary {{ background: {ACCENT}; color: #101208; border: none; font-
 QPushButton#primary:hover {{ background: #C8FF5A; }}
 QPushButton#primary:disabled {{ background: #3A4520; color: #6B7550; }}
 QPushButton#danger {{ color: {BAD}; }}
+QPushButton:checked {{ background: #2F3A1C; border-color: {ACCENT_DIM}; color: {ACCENT}; }}
 QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox, QPlainTextEdit, QTextEdit {{
     background: {BG2}; border: 1px solid {LINE}; border-radius: 4px; padding: 4px 6px;
     selection-background-color: {ACCENT_DIM}; }}

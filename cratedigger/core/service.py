@@ -842,16 +842,28 @@ class Service:
             log.info("Re-scored %d waiting files with the current matcher", n)
         return n
 
+    def count_pending(self) -> int:
+        return self.db.scalar(
+            """SELECT COUNT(DISTINCT c.track_id) FROM candidates c JOIN tracks t ON t.id=c.track_id
+               WHERE c.local_path IS NOT NULL AND t.status!='in_library' AND c.state!='rejected'
+                 AND (c.state='downloaded' OR c.source='local')""") or 0
+
     def approve_pending(self, cids: list[int], progress: Callable[[int, int, str], None] | None = None,
-                        min_score: int = 85, strict: bool = True) -> dict:
+                        min_score: int = 85, strict: bool = True, allow_duplicate: bool = False,
+                        cancelled: Callable[[], bool] | None = None) -> dict:
         """Check and approve waiting files into the library.
 
         strict ("approve all that pass"): only files that pass the virus scan and the quality check, and clearly
         match their track, are approved; the rest are left for manual review.
         not strict (the user picked these files by hand): quality warnings and a low match score don't stop
-        them. The virus scan always does, and a track already in the library is never copied twice."""
-        approved, skipped = 0, []
+        them. The virus scan always does, and a track already in the library is only copied again if the user
+        says so (allow_duplicate)."""
+        added, skipped, duplicates = [], [], []
+        checked, stopped = 0, False
         for i, cid in enumerate(cids):
+            if cancelled and cancelled():
+                stopped = True
+                break
             c = self.db.one("SELECT c.*, t.artists, t.title AS ttitle, t.status AS tstatus FROM candidates c "
                             "JOIN tracks t ON t.id=c.track_id WHERE c.id=?", (cid,))
             if c is None:
@@ -859,7 +871,11 @@ class Service:
             name = f"{lib.display_artist(c['artists'])} - {c['ttitle']}"
             if progress:
                 progress(i, len(cids), name)
-            if c["tstatus"] == "in_library":
+            checked += 1
+            if c["tstatus"] == "in_library" and not allow_duplicate:
+                if not strict:
+                    skipped.append(f"{name}: already in the library")
+                    duplicates.append(cid)
                 continue
             if not c["local_path"] or not Path(c["local_path"]).exists():
                 skipped.append(f"{name}: file is no longer on disk")
@@ -868,24 +884,63 @@ class Service:
                 lf = self.local_file_for_candidate(cid)
                 if lf is None or lf["path"] != c["local_path"]:
                     lf = self.db.one("SELECT * FROM local_files WHERE id=?", (self.analyze_candidate(cid),))
-                if self.db.scalar("SELECT status FROM tracks WHERE id=?", (c["track_id"],)) == "in_library":
-                    approved += 1  # auto mode approved it during analysis
-                    continue
                 score = self._rescore_local(cid, lf)
-                if lf["av_status"] != "clean":
-                    skipped.append(f"{name}: security scan {lf['av_status']}")
-                elif strict and lf["verdict"] != "ok":
-                    skipped.append(f"{name}: quality warnings ({', '.join(loads(lf['flags'], []) or [])})")
-                elif strict and score < min_score:
-                    skipped.append(f"{name}: uncertain match (score {score})")
-                else:
-                    self.approve(lf["id"])
-                    approved += 1
-            except Exception as e:  # LibraryError (duplicate, blocked), analysis errors
+                warned = lf["verdict"] != "ok" or score < min_score
+                lid = self.db.scalar("SELECT id FROM library WHERE local_file_id=?", (lf["id"],))
+                if lid is None:  # else auto mode approved it during analysis
+                    if lf["av_status"] != "clean":
+                        skipped.append(f"{name}: security scan {lf['av_status']}")
+                        continue
+                    if strict and lf["verdict"] != "ok":
+                        skipped.append(f"{name}: quality warnings ({', '.join(loads(lf['flags'], []) or [])})")
+                        continue
+                    if strict and score < min_score:
+                        skipped.append(f"{name}: uncertain match (score {score})")
+                        continue
+                    lid = self.approve(lf["id"], allow_duplicate=allow_duplicate)
+                added.append({"library_id": lid, "track_id": c["track_id"], "name": name, "warned": warned})
+            except lib.DuplicateError as e:
+                skipped.append(f"{name}: {e}")
+                duplicates.append(cid)
+            except Exception as e:  # LibraryError (blocked), analysis errors
                 skipped.append(f"{name}: {e}")
         if progress:
             progress(len(cids), len(cids), "done")
-        return {"approved": approved, "skipped": skipped, "checked": len(cids)}
+        return {"approved": len(added), "added": added, "skipped": skipped, "duplicates": duplicates,
+                "checked": checked, "stopped": stopped}
+
+    def undo_approve(self, added: list[dict]) -> int:
+        """Take back approvals that were just made: the copies made by them are deleted, the files they were made
+        from are waiting for approval again."""
+        n = 0
+        for a in added:
+            if self.db.one("SELECT id FROM library WHERE id=?", (a["library_id"],)) is None:
+                continue
+            for e in self.db.q("SELECT path FROM exported_files WHERE library_id=?", (a["library_id"],)):
+                Path(e["path"]).unlink(missing_ok=True)  # made by this very approval
+            self.db.exec("DELETE FROM exported_files WHERE library_id=?", (a["library_id"],))
+            lib.remove_entry(self.db, self.settings, a["library_id"], delete_copy=True)
+            self._settle_track(a["track_id"])
+            n += 1
+        return n
+
+    def reject(self, cids: list[int]) -> list[tuple[int, str]]:
+        """Turn down files or copies. Returns what undo_reject needs to restore them."""
+        before = []
+        for cid in cids:
+            c = self.db.one("SELECT * FROM candidates WHERE id=?", (cid,))
+            if c is None or c["state"] == "rejected":
+                continue
+            before += [(x["id"], "cancelled" if x["state"] in DL_ACTIVE else x["state"])
+                       for x in (c, *self._same_file(c))]
+            self.set_candidate_state(cid, "rejected")
+        return before
+
+    def undo_reject(self, before: list[tuple[int, str]]) -> None:
+        for cid, state in before:
+            self.db.exec("UPDATE candidates SET state=? WHERE id=? AND state='rejected'", (state, cid))
+        for tid in {self.db.scalar("SELECT track_id FROM candidates WHERE id=?", (cid,)) for cid, _ in before}:
+            self._settle_track(tid)
 
     # ================================================================ automatic approval (Settings toggle)
     def auto_mode_active(self) -> bool:

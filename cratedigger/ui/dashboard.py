@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QFrame, QGridLayout, QHBoxLayout, QLabel, QMessag
 
 from ..core.service import TRACK_STATUSES
 from . import theme
+from .playlist import STATUS_LABELS
 from .common import StatCard, open_path
 
 
@@ -106,7 +107,7 @@ class Dashboard(QWidget):
 
         # Quick actions
         qa = QHBoxLayout()
-        for text, page in (("Import / manage playlist →", "playlist"), ("Review results →", "results"),
+        for text, page in (("Import / manage playlist →", "playlist"), ("Review files →", "review"),
                            ("Library && Rekordbox export →", "library")):
             b = QPushButton(text)
             b.clicked.connect(lambda _=False, p=page: self.navigate.emit(p))
@@ -149,7 +150,7 @@ class Dashboard(QWidget):
             seg = QFrame()
             seg.setStyleSheet(f"background:{theme.STATUS_COLORS.get(st, theme.MUTED)}; border-radius:2px;")
             self.bar_lay.addWidget(seg, n)
-            legend.append(f"<span style='color:{theme.STATUS_COLORS.get(st)}'>■</span> {st.replace('_', ' ')} {n}")
+            legend.append(f"<span style='color:{theme.STATUS_COLORS.get(st)}'>■</span> {STATUS_LABELS[st]} {n}")
         self.legend.setText("&nbsp;&nbsp;&nbsp;".join(legend) or "Import a Spotify CSV to begin.")
 
         done = self.svc.db.scalar("SELECT COUNT(*) FROM searches WHERE status IN ('done','failed','cancelled')") or 0
@@ -189,5 +190,5 @@ class Dashboard(QWidget):
         else:
             help_ = (f"Searches are paced at one every {self.svc.settings.search_interval_s:g}s to respect the Soulseek "
                      "network. Without the plugin you can still copy queries into Nicotine+ manually and import "
-                     "the downloaded files with Library → Scan folders.")
+                     "the downloaded files with Review → Find files I already have.")
         self.bridge_help.setText(help_)

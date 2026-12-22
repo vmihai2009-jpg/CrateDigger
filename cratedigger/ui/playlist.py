@@ -35,10 +35,18 @@ def track_rows(db, min_score, playlist_id=None):
     return [dict(r) for r in db.q(sql, params)]
 
 
+STATUS_LABELS = {"new": "Not searched", "queued": "Searching", "searching": "Searching", "review": "Choose a copy",
+                 "selected": "Ready to download", "missing": "Not found", "failed": "Search failed",
+                 "downloading": "Downloading", "downloaded": "To review", "in_library": "In library"}
+
+
+def plain_status(r) -> str:
+    return STATUS_LABELS.get(r["status"], r["status"])
+
+
 TRACK_COLS = [
     Col("#", "id", width=40, align="right", sort=lambda r: r["id"]),
-    Col("Status", "status", width=84, color=lambda r: theme.STATUS_COLORS.get(r["status"]),
-        fmt=lambda r: r["status"].replace("_", " ")),
+    Col("Status", "status", width=120, color=lambda r: theme.STATUS_COLORS.get(r["status"]), fmt=plain_status),
     Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=170),
     Col("Title", "title", width=220),
     Col("Album", "album", width=150),
@@ -109,7 +117,7 @@ class PlaylistPage(QWidget):
         self.status = QComboBox()
         self.status.addItem("All statuses", None)
         for s in TRACK_STATUSES:
-            self.status.addItem(s.replace("_", " "), s)
+            self.status.addItem(STATUS_LABELS[s], s)
         self.status.currentIndexChanged.connect(self.apply_filter)
         self.bpm_lo = QDoubleSpinBox()
         self.bpm_hi = QDoubleSpinBox()
@@ -314,7 +322,7 @@ class PlaylistPage(QWidget):
         if not st.logged_in:
             QMessageBox.warning(self, "Nicotine+ not connected", st.message)
             return
-        from .results import BulkAuthorizeDialog
+        from .review import BulkAuthorizeDialog
         dlg = BulkAuthorizeDialog(self.svc, plan, self, left_out_text(left_out))
         if dlg.exec() != QDialog.Accepted:
             return
@@ -400,7 +408,7 @@ class PlaylistPage(QWidget):
                     "deleted and their downloads stop. Files already downloaded or in your library are not touched.")
         if QMessageBox.question(self, "Remove tracks", text) != QMessageBox.Yes:
             return
-        res = self.svc.remove_tracks([r["id"] for r in rows], pid)
+        self.svc.remove_tracks([r["id"] for r in rows], pid)
         self.view.clearSelection()
         self.reload_playlists()
         self.refresh()

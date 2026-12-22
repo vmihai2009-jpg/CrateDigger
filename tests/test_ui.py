@@ -6,6 +6,7 @@ import pytest
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
 
+from PySide6 import QtCore, QtTest  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
 
 from cratedigger.core.bridge import NicotineBridge  # noqa: E402
@@ -62,26 +63,106 @@ def test_actions_use_only_the_rows_on_screen(win, monkeypatch):
 
 def test_refresh_keeps_selection_and_sorting(win, app):
     win.open_track(1)
-    view = win.results.cview
+    view = win.review.cview
     view.sortByColumn(0, Qt.AscendingOrder)
     view.selectRow(0)
-    before = win.results._cand()["id"]
-    win.results.load_candidates()
-    assert win.results._cand()["id"] == before
+    before = win.review._cand()["id"]
+    win.review.load_candidates()
+    assert win.review._cand()["id"] == before
     assert view.horizontalHeader().sortIndicatorSection() == 0
 
 
-def test_library_page_updates_while_open(win, tmp_path):
-    win.goto("library")
-    f = tmp_path / "s.flac"
-    f.write_bytes(b"x")
-    win.svc.db.exec("UPDATE candidates SET state='downloaded', local_path=? WHERE id=1", (str(f),))
-    win.svc.db.exec("UPDATE tracks SET status='downloaded' WHERE id=1")
+@pytest.fixture
+def files(win, app, tmp_path, monkeypatch):
+    """Tracks 1 to 4 are downloaded: 1 and 2 pass the check, 3 has warnings, 4 is infected."""
+    from cratedigger.core import security
+    from cratedigger.core.security import ScanResult
+    clean = ScanResult("clean", [], [], "test")
+    monkeypatch.setattr(security, "scan_file", lambda p, **k: clean)
+    svc = win.svc
+    svc.downloads_to_analyze = lambda: []
+    for i, (verdict, av) in enumerate((("ok", "clean"), ("ok", "clean"), ("warn", "clean"), ("bad", "infected")), 1):
+        f = tmp_path / f"s{i}.flac"
+        f.write_bytes(b"x" * i)
+        cid = 3 * i - 2
+        svc.db.exec("UPDATE candidates SET state='downloaded', local_path=? WHERE id=?", (str(f), cid))
+        svc.db.exec("UPDATE tracks SET status='downloaded', duration_ms=300000 WHERE id=?", (i,))
+        svc.db.exec("INSERT INTO local_files(track_id, candidate_id, path, sha1, verdict, av_status, flags, duration_s, "
+                    "tag_artist, tag_title) VALUES (?,?,?,?,?,?,'[]',300,?,?)",
+                    (i, cid, str(f), str(i), verdict, av, f"Artist {i - 1}", f"Song {i - 1}"))
+    win.goto("review")
+
+    def wait():
+        for _ in range(500):
+            if not win.review._running and not win.review._jobs:
+                break
+            app.processEvents()
+            QtCore.QThread.msleep(5)
+        else:
+            raise AssertionError("approval did not finish")
+    return wait
+
+
+def _press(win, key):
+    win.activateWindow()
+    win.review.tview.setFocus()
+    QtTest.QTest.keyClick(win.review.tview, key)
+
+
+def test_review_approve_reject_undo(win, files, app):
+    page, svc = win.review, win.svc
+    assert page.tproxy.rowCount() == 4 and page.track_id == 1
+    page.approve()
+    assert page.track_id == 2  # already on the next one while the first is being copied
+    files()
+    assert svc.db.scalar("SELECT status FROM tracks WHERE id=1") == "in_library"
+    page.tview.selectRow(1)
+    assert page.track_id == 3
+    page.approve()             # by hand: warnings don't stop it
+    files()
+    assert "with warnings" in page.result.text() and svc.db.scalar("SELECT COUNT(*) FROM library") == 2
+    copy = svc.db.scalar("SELECT library_path FROM library WHERE track_id=3")
+    page.undo()
+    assert not os.path.exists(copy) and svc.db.scalar("SELECT status FROM tracks WHERE id=3") == "downloaded"
+    page.show_track(2)
+    page.reject()
+    assert svc.db.scalar("SELECT state FROM candidates WHERE id=4") == "rejected"
+    page.undo()
+    assert svc.db.scalar("SELECT state FROM candidates WHERE id=4") == "downloaded"
+    assert page.tproxy.rowCount() == 3 and page.b_undo.isHidden() is False  # the first approval can still be undone
+
+
+def test_review_approve_all_and_infected(win, files):
+    page, svc = win.review, win.svc
+    page.approve_all()
+    files()
+    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 2 and page.tproxy.rowCount() == 2
+    assert "2 added" in page.result.text() and "2 not added" in page.result.text()
+    page.tview.selectAll()
+    assert page.b_approve.text() == "Approve 2 files"
+    page.approve()
+    files()
+    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 3  # the infected one never goes in
+    assert "infected" in page.result.text()
+
+
+def test_review_keys(win, files, app):
+    _press(win, Qt.Key_R)
+    assert win.svc.db.scalar("SELECT state FROM candidates WHERE id=1") == "rejected"
+    _press(win, Qt.Key_A)
+    files()
+    assert win.svc.db.scalar("SELECT status FROM tracks WHERE id=2") == "in_library"
+
+
+def test_review_updates_while_open(win, files):
+    win.review.tview.selectRow(1)
+    win.svc.db.exec("UPDATE candidates SET state='new', local_path=NULL WHERE id=1")
+    win.svc.db.exec("UPDATE tracks SET status='review' WHERE id=1")
     win._mark_dirty()
-    win.svc.downloads_to_analyze = lambda: []
     win.tick()
     win.tick()
-    assert win.library.pending_model.rowCount() == 1
+    assert win.review.tproxy.rowCount() == 3 and win.review.track_id == 2
+    assert "(3)" in win.nav.item(4).text()
 
 
 def test_blank_library_folder_is_refused(win, monkeypatch):
@@ -106,5 +187,5 @@ def test_downloads_page(win, monkeypatch):
     assert page.b_cancel.isEnabled() and not page.b_again.isEnabled()
     page.b_cancel.click()
     assert page.count.text().startswith("1 running · 1 stopped")
-    win._show_download_counts()
+    win._show_counts()
     assert "(1)" in win.nav.item(3).text() and "1 downloading" in win.dl_lbl.text()

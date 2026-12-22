@@ -12,13 +12,13 @@ from .downloads import DownloadsPage
 from .library_view import LibraryPage
 from .misc_pages import ActivityPage, SettingsPage
 from .playlist import PlaylistPage
-from .results import ResultsPage
+from .review import ReviewPage
 from .set_page import SetPage
 from .updates import UpdateController
 
 log = logging.getLogger(__name__)
-PAGES = ["dashboard", "playlist", "set", "downloads", "results", "library", "activity", "settings"]
-LABELS = ["Dashboard", "Playlist", "Analyse a set", "Downloads", "Search results", "Library", "Activity", "Settings"]
+PAGES = ["dashboard", "playlist", "set", "downloads", "review", "library", "activity", "settings"]
+LABELS = ["Dashboard", "Playlist", "Analyse a set", "Downloads", "Review", "Library", "Activity", "Settings"]
 
 
 class MainWindow(QMainWindow):
@@ -59,12 +59,12 @@ class MainWindow(QMainWindow):
         self.playlist = PlaylistPage(svc)
         self.set_page = SetPage(svc)
         self.downloads = DownloadsPage(svc)
-        self.results = ResultsPage(svc)
+        self.review = ReviewPage(svc)
         self.library = LibraryPage(svc)
         self.activity = ActivityPage()
         self.settings_page = SettingsPage(svc, self.refresh_all)
         self.pages = {"dashboard": self.dashboard, "playlist": self.playlist, "set": self.set_page,
-                      "downloads": self.downloads, "results": self.results,
+                      "downloads": self.downloads, "review": self.review,
                       "library": self.library, "activity": self.activity, "settings": self.settings_page}
         for name in PAGES:
             self.stack.addWidget(self.pages[name])
@@ -73,7 +73,7 @@ class MainWindow(QMainWindow):
         self.playlist.open_track.connect(self.open_track)
         self.downloads.open_track.connect(self.open_track)
         self.set_page.playlist_created.connect(self.show_playlist)
-        for p in (self.playlist, self.set_page, self.downloads, self.results, self.library):
+        for p in (self.playlist, self.set_page, self.downloads, self.review, self.library):
             p.changed.connect(self._mark_dirty)
 
         # status bar
@@ -113,8 +113,8 @@ class MainWindow(QMainWindow):
         self.nav.setCurrentRow(PAGES.index(name))
 
     def open_track(self, track_id: int):
-        self.goto("results")
-        self.results.show_track(track_id)
+        self.goto("review")
+        self.review.show_track(track_id)
 
     def show_playlist(self, playlist_id: int):
         self.playlist.reload_playlists()
@@ -154,13 +154,15 @@ class MainWindow(QMainWindow):
         self._mark_dirty()
         self.refresh_current()
 
-    def _show_download_counts(self):
+    def _show_counts(self):
         rows = self.svc.downloads()
         active = sum(r["group"] == "active" for r in rows)
         stopped = sum(r["group"] == "stopped" for r in rows)
         parts = ([f"{active} downloading"] if active else []) + ([f"{stopped} stopped"] if stopped else [])
         self.dl_lbl.setText(f"<a style='color:{theme.MUTED}' href='#'>{' · '.join(parts)}</a>" if parts else "")
-        self.nav.item(PAGES.index("downloads")).setText("Downloads" + (f"  ({active})" if active else ""))
+        waiting = self.svc.count_pending()
+        for page, n in (("downloads", active), ("review", waiting)):
+            self.nav.item(PAGES.index(page)).setText(LABELS[PAGES.index(page)] + (f"  ({n})" if n else ""))
 
     # ------------------------------------------------------------ polling loop
     def tick(self):
@@ -187,7 +189,7 @@ class MainWindow(QMainWindow):
         self.queue_lbl.setText(f"{pend} searches pending" if pend else "Search queue idle")
         self.queue_bar.setMaximum(max(total, 1))
         self.queue_bar.setValue(total - pend if total else 0)
-        self._show_download_counts()
+        self._show_counts()
         page = self.stack.currentWidget()
         if changed or (self._dirty and self._ticks % 2 == 0):
             self._dirty = False
@@ -195,11 +197,13 @@ class MainWindow(QMainWindow):
                 self.dashboard.refresh()
             elif page is self.playlist:
                 self.playlist.refresh()
-            elif page is self.results:
-                if self.results.track_id in changed or not changed:
-                    self.results.load_candidates()
-                if changed and self._ticks % 3 == 0:
-                    self.results.refresh()
+            elif page is self.review:
+                if not changed or self._ticks % 3 == 0:
+                    self.review.refresh()
+                else:
+                    self._dirty = True  # catch up with the list in a moment
+                    if self.review.track_id in changed:
+                        self.review.load_candidates()
             elif page is self.library:
                 self.library.refresh()
             elif page is self.downloads:
