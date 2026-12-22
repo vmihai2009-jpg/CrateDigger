@@ -57,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
 
         def shoot():
             win.goto(page)
-            if page == "results":
+            if page == "review":
                 tid = svc.db.scalar("SELECT track_id FROM candidates ORDER BY score DESC LIMIT 1")
                 if tid:
                     win.open_track(tid)

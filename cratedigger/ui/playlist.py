@@ -3,14 +3,14 @@ from __future__ import annotations
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QPushButton, QVBoxLayout, QWidget)
+                               QMessageBox, QProgressDialog, QPushButton, QVBoxLayout, QWidget)
 
 from ..core.quality import TIER_LABELS
 from ..core.service import TRACK_STATUSES
 from ..core.text import camelot, key_name
 from . import theme
 from .common import (Col, DictTableModel, fmt_dur, hbox, make_table, needs_fresh_av, open_path, reveal_in_finder,
-                     is_editing, score_color, selected_rows, set_rows_keep, visible_rows)
+                     is_editing, run_bg, score_color, selected_rows, set_rows_keep, visible_rows)
 
 TRACK_SQL = """
 SELECT t.*,
@@ -131,19 +131,20 @@ class PlaylistPage(QWidget):
         self.count.setObjectName("muted")
         review = QPushButton("Review && select best")
         review.setToolTip("For every track in this playlist, select the best match (score ≥ 85, no security or size "
-                          "flags; best quality, then free slot). Writes a review page to ~/Tracks/<playlist>/.")
+                          "flags; best quality, then free slot). Writes a review page to the library's _Reports folder.")
         review.clicked.connect(lambda: self.auto_review())
         bulk = QPushButton("Authorise && download selected…")
         bulk.setToolTip("Queue the selected/best match of the highlighted tracks (or the whole playlist) in "
                         "Nicotine+, after you record one authorisation basis.")
         bulk.clicked.connect(lambda: self.bulk_download())
-        export = QPushButton("Export to ~/Tracks")
-        export.setObjectName("primary")
-        export.setToolTip("Copy this playlist's approved tracks to ~/Tracks/<playlist>/ and update "
-                          "~/Tracks/CrateDigger_rekordbox.xml (mihai → Tracks → <playlist>)")
-        export.clicked.connect(lambda: self.export_playlist())
+        export = QPushButton("Send to Rekordbox")
+        export.setToolTip("Update the rekordbox file with every playlist and approved song")
+        export.clicked.connect(lambda: self.send_to_rekordbox())
+        usb = QPushButton("Copy to a folder…")
+        usb.setToolTip("Copy this playlist's approved songs to a USB stick or another folder")
+        usb.clicked.connect(lambda: self.copy_to_folder())
         lay.addWidget(hbox(self.search_all, self.search_sel, retry, cancel, copyq, None, self.count))
-        lay.addWidget(hbox(review, bulk, export, None))
+        lay.addWidget(hbox(review, bulk, export, usb, None))
         lay.addWidget(hbox(self.text, self.genre, self.status, QLabel("BPM"), self.bpm_lo, QLabel("–"), self.bpm_hi))
 
         self.model = DictTableModel(TRACK_COLS)
@@ -332,24 +333,50 @@ class PlaylistPage(QWidget):
         QMessageBox.information(self, "Downloads queued", f"{len(res['queued'])} downloads queued in Nicotine+. "
                                 "Each file is virus-scanned and quality-checked automatically when it arrives.")
 
-    def export_playlist(self):
+    def send_to_rekordbox(self):
+        from .library_view import send_to_rekordbox
+        send_to_rekordbox(self, self.svc)
+
+    def copy_to_folder(self):
         pid = self._playlist_id()
         if pid is None:
             return
-        from ..core.rekordbox import export_playlist
-        try:
-            res = export_playlist(self.svc.db, self.svc.settings, pid)
-        except Exception as e:
-            QMessageBox.critical(self, "Export failed", str(e))
+        from ..core.rekordbox import copy_playlist
+        dest = QFileDialog.getExistingDirectory(self, "Copy this playlist to (for example a USB stick)")
+        if not dest:
             return
-        path = " → ".join(self.svc.settings.rekordbox_folder_path)
-        QMessageBox.information(
-            self, "Playlist exported",
-            f"{res['approved']} of {res['total']} tracks are approved: {res['copied']} copied now, "
-            f"{res['already']} already there.\n\nFolder: {res['folder']}\nrekordbox XML: {res['xml']}\n\n"
-            f"In rekordbox the playlist appears under rekordbox xml → {path} → (playlist). Tracks you approve later "
-            "are added to this folder and the XML automatically.")
-        open_path(res["folder"])
+        dlg = QProgressDialog("Copying…", "Stop", 0, 0, self)
+        dlg.setWindowTitle("Copy playlist")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setAutoReset(False)
+        stopped = []
+        dlg.canceled.connect(lambda: stopped.append(1))
+        dlg.show()
+
+        def prog(i, n, name):
+            if not stopped:
+                dlg.setMaximum(n)
+                dlg.setValue(i)
+                dlg.setLabelText(name)
+
+        def done(res):
+            dlg.close()
+            text = f"{res['copied']} songs copied"
+            if res["already"]:
+                text += f", {res['already']} were there already"
+            text += f".\n\n{res['folder']}"
+            if res["total"] > res["approved"]:
+                text += f"\n\n{res['total'] - res['approved']} songs of this playlist are not in your library yet."
+            if res["missing"]:
+                text += f"\n\n{res['missing']} library files are missing."
+            QMessageBox.information(self, "Stopped" if stopped else "Playlist copied", text)
+
+        def fail(msg):
+            dlg.close()
+            QMessageBox.critical(self, "Copy failed", msg)
+
+        self._copy = run_bg(copy_playlist, self.svc.db, pid, dest, on_done=done, on_fail=fail, on_progress=prog,
+                            cancelled=lambda: bool(stopped))
 
     def copy_queries(self):
         rows = selected_rows(self.view, self.proxy) or visible_rows(self.proxy)
@@ -370,6 +397,7 @@ class PlaylistPage(QWidget):
         rows = selected_rows(self.view, self.proxy)
         if not rows:
             return
+        from .library_view import folder_names
         m = QMenu(self)
         n = len(rows)
         many = f" {n} tracks" if n > 1 else ""
@@ -385,7 +413,7 @@ class PlaylistPage(QWidget):
         m.addAction("Copy query", lambda: QGuiApplication.clipboard().setText(rows[0]["search_query"] or ""))
         m.addSeparator()
         fm = m.addMenu("Set library folder")
-        for f in [r[0] for r in self.svc.settings.genre_rules] + ["Unsorted"]:
+        for f in folder_names(self.svc):
             fm.addAction(f, lambda f=f: self.set_folder(rows, f))
         m.addSeparator()
         label = "Remove from this playlist" if self.playlist_box.currentData() is not None else "Delete from CrateDigger"
@@ -427,6 +455,13 @@ class PlaylistPage(QWidget):
             self._queue([row["id"]], query=q.strip())
 
     def set_folder(self, rows, folder):
-        for r in rows:
-            self.svc.db.exec("UPDATE tracks SET genre_folder=? WHERE id=?", (folder, r["id"]))
+        from .library_view import confirm_move
+        tids = [r["id"] for r in rows if r["genre_folder"] != folder]
+        if not confirm_move(self, self.svc, self.svc.library_ids(tids)):
+            return
+        try:
+            self.svc.set_genre_folder(tids, folder)
+        except Exception as e:
+            QMessageBox.critical(self, "Move failed", str(e))
         self.refresh()
+        self.changed.emit()

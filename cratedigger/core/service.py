@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable
 
 from . import library as lib
+from . import rekordbox
 from .audio_analysis import analyze_file
 from .bridge import NicotineBridge
 from .csv_import import ImportResult, import_csv
@@ -53,6 +54,9 @@ class Service:
         self.bridge = bridge or NicotineBridge()
         self._synced_session = ""   # plugin session our unfinished downloads were last reported to
         self._disk_index: tuple[float, dict] = (0.0, {})
+        self._exported = ""         # what the rekordbox file held when it was last written (see export_is_stale)
+        if rekordbox.xml_path(settings).exists() and not self.db.scalar("SELECT COUNT(exported_at) FROM library"):
+            self.db.exec("UPDATE library SET exported_at=datetime('now')")  # exported before 0.4.9 kept track
         self.repair_statuses()
 
     def repair_statuses(self) -> int:
@@ -773,15 +777,38 @@ class Service:
         return self.db.one("SELECT * FROM local_files WHERE candidate_id=? ORDER BY id DESC", (cid,))
 
     def approve(self, local_file_id: int, genre_folder: str | None = None, allow_duplicate: bool = False) -> int:
-        lid = lib.approve(self.db, self.settings, local_file_id, genre_folder=genre_folder,
-                          allow_duplicate=allow_duplicate)
-        tid = self.db.scalar("SELECT track_id FROM library WHERE id=?", (lid,))
-        try:
-            from .rekordbox import refresh_exports_for_track
-            refresh_exports_for_track(self.db, self.settings, tid)
-        except Exception:
-            log.exception("could not add approved track to exported playlist folders")
-        return lid
+        return lib.approve(self.db, self.settings, local_file_id, genre_folder=genre_folder,
+                           allow_duplicate=allow_duplicate)
+
+    # ================================================================ library and rekordbox
+    def remove_from_library(self, library_ids: list[int]) -> None:
+        """Library copies go to the Trash. The files they were made from stay, and wait for approval again."""
+        for lid in library_ids:
+            tid = self.db.scalar("SELECT track_id FROM library WHERE id=?", (lid,))
+            lib.remove_entry(self.db, self.settings, lid, copy="trash")
+            if tid:
+                self._settle_track(tid)
+
+    def library_ids(self, track_ids: list[int]) -> list[int]:
+        return [r[0] for t in track_ids for r in self.db.q("SELECT id FROM library WHERE track_id=?", (t,))]
+
+    def set_genre_folder(self, track_ids: list[int], folder: str) -> None:
+        """Songs that are in the library already move there; the others go there when they are approved."""
+        for t in track_ids:
+            self.db.exec("UPDATE tracks SET genre_folder=? WHERE id=?", (folder, t))
+        for lid in self.library_ids(track_ids):
+            lib.update_entry(self.db, self.settings, lid, {"genre_folder": folder})
+
+    def export_rekordbox(self) -> dict:
+        sig = rekordbox.signature(self.db, self.settings)
+        res = rekordbox.export(self.db, self.settings)
+        self._exported = sig
+        return res
+
+    def export_is_stale(self) -> bool:
+        """The rekordbox file was made before, and something in it has changed since."""
+        return rekordbox.exported_before(self.settings) and \
+            rekordbox.signature(self.db, self.settings) != self._exported
 
     # ================================================================ files waiting for approval
     def file_for_track(self, track_id: int) -> str | None:
@@ -916,10 +943,7 @@ class Service:
         for a in added:
             if self.db.one("SELECT id FROM library WHERE id=?", (a["library_id"],)) is None:
                 continue
-            for e in self.db.q("SELECT path FROM exported_files WHERE library_id=?", (a["library_id"],)):
-                Path(e["path"]).unlink(missing_ok=True)  # made by this very approval
-            self.db.exec("DELETE FROM exported_files WHERE library_id=?", (a["library_id"],))
-            lib.remove_entry(self.db, self.settings, a["library_id"], delete_copy=True)
+            lib.remove_entry(self.db, self.settings, a["library_id"], copy="delete")
             self._settle_track(a["track_id"])
             n += 1
         return n

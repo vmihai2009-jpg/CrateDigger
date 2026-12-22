@@ -1,9 +1,9 @@
 """Paths and user settings.
 
-Everything CrateDigger writes lives in one of three places:
+Everything CrateDigger writes lives in one of two places:
   * APP_DIR      ~/Library/Application Support/CrateDigger  (database, logs, bridge spool)
   * library_root ~/Music/CrateDigger by default             (organised copies of approved files)
-  * export dir   <library_root>/_Rekordbox                  (rekordbox XML + M3U8 playlists)
+                 with _Rekordbox (the rekordbox XML + M3U8 playlists) and _Reports inside
 Source files (your existing collection, Nicotine+ downloads) are only ever read.
 """
 from __future__ import annotations
@@ -51,10 +51,9 @@ class Settings:
     min_match_score: int = 55            # below this a candidate is hidden by default
     genre_rules: list[list] = field(default_factory=lambda: [list(r) for r in DEFAULT_GENRE_RULES])
     filename_pattern: str = "{artist} - {title}"
-    # Per-playlist export: files go to <playlist_export_root>/<playlist name>/, and the rekordbox XML nests the
-    # playlists under this folder path (e.g. mihai → Tracks → To_add).
-    playlist_export_root: str = str(HOME / "Tracks")
-    rekordbox_folder_path: list[str] = field(default_factory=lambda: ["mihai", "Tracks"])
+    previous_library_roots: list[str] = field(default_factory=list)  # files approved there stay editable
+    rekordbox_folder_path: list[str] = field(default_factory=lambda: ["CrateDigger"])  # where playlists sit in the XML
+    playlist_export_root: str = str(HOME / "Tracks")  # only read: playlist copies made before 0.4.9
     # Automatic approval of the best match (off by default). Enabling it in Settings requires choosing a
     # standing authorisation basis, which is recorded on every file it downloads.
     auto_approve_best: bool = False
@@ -74,6 +73,8 @@ class Settings:
                 for k, v in data.items():
                     if hasattr(s, k):
                         setattr(s, k, v)
+                if "rekordbox_folder_path" not in data and (Path(s.playlist_export_root) / "CrateDigger_rekordbox.xml").exists():
+                    s.rekordbox_folder_path = ["mihai", "Tracks"]  # the default until 0.4.8: keep the playlists in place
             except (OSError, ValueError):
                 pass
         return s
@@ -83,6 +84,11 @@ class Settings:
         tmp = SETTINGS_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(asdict(self), indent=2), "utf-8")
         tmp.replace(SETTINGS_PATH)
+
+
+def library_roots(settings) -> list[Path]:
+    """The library folder, and the ones used before it."""
+    return [Path(r).expanduser().resolve() for r in (settings.library_root, *settings.previous_library_roots) if r]
 
 
 def ensure_dirs() -> None:

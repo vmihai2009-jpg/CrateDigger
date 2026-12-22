@@ -92,6 +92,7 @@ class MainWindow(QMainWindow):
 
         self._dirty = True
         self._ticks = 0
+        self._exporting = False
         self._analyzing: set[int] = set()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.tick)
@@ -181,6 +182,12 @@ class MainWindow(QMainWindow):
                 run_bg(self.svc.analyze_candidate, cid,
                        on_done=lambda _, c=cid: (self._analyzing.discard(c), self._mark_dirty()),
                        on_fail=lambda msg, c=cid: log.error("analysis of candidate %s failed: %s", c, msg))
+        if self._ticks % 5 == 0 and not self._exporting and self.svc.export_is_stale():
+            self._exporting = True  # keep the rekordbox file up to date once it exists
+
+            def exported(*_):
+                self._exporting = False
+            run_bg(self.svc.export_rekordbox, on_done=exported, on_fail=exported)
         st = self.svc.bridge.status()
         color = theme.OK if st.logged_in else theme.WARN if st.installed else theme.BAD
         self.bridge_lbl.setText(f"<span style='color:{color}'>●</span> Nicotine+: {st.message}")

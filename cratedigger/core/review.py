@@ -1,8 +1,8 @@
 """Automatic review: pick the best match per track and write a reference report.
 
 Selecting is not downloading: the chosen candidate is marked 'selected'; downloads still need an authorisation
-basis recorded by the user (bulk dialog). The report is a self-contained HTML page saved next to the playlist's
-exported files, so the decision can be checked later (Spotify preview link, chosen file, alternatives, flags).
+basis recorded by the user (bulk dialog). The report is a self-contained HTML page saved in the
+library's _Reports folder, so the decision can be checked later (Spotify preview link, chosen file, alternatives, flags).
 """
 from __future__ import annotations
 
@@ -58,10 +58,10 @@ def _fmt_dur(s):
 
 
 def write_report(svc, playlist_id: int) -> Path:
-    from .rekordbox import playlist_folder
+    from .text import clean_filename
     db = svc.db
     pl = db.one("SELECT * FROM playlists WHERE id=?", (playlist_id,))
-    folder = playlist_folder(svc.settings, pl["name"])
+    folder = Path(svc.settings.library_root).expanduser() / "_Reports"
     folder.mkdir(parents=True, exist_ok=True)
     rows = []
     counts = {"selected": 0, "manual": 0, "missing": 0, "library": 0}
@@ -119,6 +119,6 @@ Selected ≠ downloaded: downloads need your recorded authorisation.</div>
 <span><b>{counts['manual']}</b> check manually</span><span><b>{counts['missing']}</b> not found</span></div>
 <table><tr><th>Track (Spotify reference)</th><th>Preview</th><th>State</th><th>Match</th><th>Quality (reported)</th><th>Length</th><th>Chosen file</th><th>Notes</th></tr>
 {''.join(rows)}</table></body></html>"""
-    out = folder / "CrateDigger review.html"
+    out = folder / f"{clean_filename(pl['name'])}.html"
     out.write_text(doc, "utf-8")
     return out

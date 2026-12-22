@@ -14,6 +14,7 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from .config import library_roots
 from .db import Database
 from .text import camelot, clean_filename, key_name, norm, split_artists
 
@@ -63,7 +64,14 @@ def safe_copy(src: Path, dst: Path) -> Path:
         shutil.copy2(src, tmp)
     try:
         # os.link fails if dst appeared meanwhile, which guarantees no overwrite
-        os.link(tmp, dst)
+        try:
+            os.link(tmp, dst)
+        except FileExistsError:
+            raise
+        except OSError:  # USB sticks (exFAT, FAT32) have no hard links
+            if dst.exists():
+                raise FileExistsError(dst)
+            os.rename(tmp, dst)
     finally:
         tmp.unlink(missing_ok=True)
     return dst
@@ -255,8 +263,17 @@ def duplicate_groups(db: Database) -> dict[int, int]:
     return out
 
 
+def _root_of(settings, path: Path) -> Path | None:
+    """The library folder this file is in (the current one, or one used before), else None."""
+    p = path.resolve()
+    return next((r for r in library_roots(settings) if p.is_relative_to(r)), None)
+
+
 def update_entry(db: Database, settings, library_id: int, changes: dict) -> None:
-    """Edit metadata (and optionally genre folder) of a library entry; re-tags and moves the library copy."""
+    """Edit metadata (and optionally genre folder) of a library entry; re-tags and moves the library copy.
+
+    Once rekordbox knows the file, a new artist or title only changes the tags: rekordbox finds files by their path,
+    so renaming would lose its cues. Choosing another folder always moves the file."""
     row = db.one("SELECT * FROM library WHERE id=?", (library_id,))
     if row is None:
         raise LibraryError("library entry not found")
@@ -267,36 +284,50 @@ def update_entry(db: Database, settings, library_id: int, changes: dict) -> None
     new = dict(row)
     new.update(changes)
     path = Path(row["library_path"])
-    root = Path(settings.library_root).expanduser()
-    if not str(path.resolve()).startswith(str(root.resolve())):
+    root = _root_of(settings, path)
+    if root is None:
         raise LibraryError("refusing to modify a file outside the CrateDigger library")
-    if any(k in changes for k in ("artist", "title", "genre_folder")):
+    renamed = any(k in changes and changes[k] != row[k] for k in ("artist", "title"))
+    if changes.get("genre_folder", row["genre_folder"]) != row["genre_folder"] or (renamed and not row["exported_at"]):
         dst = target_path(root, new["genre_folder"], new["artist"], new["title"], path.suffix, settings.filename_pattern)
+        if row["exported_at"]:
+            dst = dst.with_name(path.name)
         if dst != path:
             dst = _unique(dst)
             dst.parent.mkdir(parents=True, exist_ok=True)
             os.rename(path, dst)  # our own copy, inside the library
             path = dst
             new["library_path"] = str(dst)
-    write_tags(path, {"artist": new["artist"], "title": new["title"], "album": new["album"], "genre": new["genre"],
-                      "bpm": new["bpm"], "key": new["musical_key"], "isrc": new["isrc"], "label": new["label"],
-                      "year": new["year"]})
+    copies = [Path(r["path"]) for r in db.q("SELECT path FROM exported_files WHERE library_id=?", (library_id,))]
+    for p in [path, *(c for c in copies if c.exists())]:  # rekordbox may be using a copy made before 0.4.9
+        write_tags(p, {"artist": new["artist"], "title": new["title"], "album": new["album"], "genre": new["genre"],
+                       "bpm": new["bpm"], "key": new["musical_key"], "isrc": new["isrc"], "label": new["label"],
+                       "year": new["year"]})
     cols = list(changes) + (["library_path"] if new["library_path"] != row["library_path"] else [])
     db.exec(f"UPDATE library SET {', '.join(c + '=?' for c in cols)}, tags_written=1 WHERE id=?",
             [new[c] for c in cols] + [library_id])
 
 
-def remove_entry(db: Database, settings, library_id: int, delete_copy: bool = False) -> None:
+def move_to_trash(path: Path) -> None:
+    from PySide6.QtCore import QFile
+    f = QFile(str(path))
+    if not f.moveToTrash():
+        raise LibraryError(f"could not move {path.name} to the Trash: {f.errorString()}")
+
+
+def remove_entry(db: Database, settings, library_id: int, copy: str = "keep") -> None:
+    """Take a song out of the library. copy: what happens to the library's file: "keep", "trash" or "delete"."""
     row = db.one("SELECT * FROM library WHERE id=?", (library_id,))
     if row is None:
         return
-    if delete_copy:
-        p = Path(row["library_path"])
-        root = Path(settings.library_root).expanduser().resolve()
-        if str(p.resolve()).startswith(str(root)) and p.exists():
-            p.unlink()  # only ever our own library copy
+    p = Path(row["library_path"])
+    if copy != "keep" and p.exists() and _root_of(settings, p):  # only ever our own library copy
+        if copy == "trash":
+            move_to_trash(p)
+        else:
+            p.unlink()
     db.exec("DELETE FROM library WHERE id=?", (library_id,))
-    if row["track_id"]:
+    if row["track_id"] and not db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (row["track_id"],)):
         db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status='in_library'", (row["track_id"],))
 
 

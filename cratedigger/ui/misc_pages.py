@@ -69,7 +69,16 @@ class SettingsPage(QWidget):
         self.library_root = QLineEdit(s.library_root)
         pick = QPushButton("Choose…")
         pick.clicked.connect(lambda: self._pick(self.library_root))
-        f1.addRow("Library root", hbox(self.library_root, pick))
+        f1.addRow("Music folder", hbox(self.library_root, pick))
+        note = QLabel("Every approved song is copied here, sorted into genre folders. This is the only place CrateDigger "
+                      "puts music. If you change it, songs you already have stay where they are and keep working.")
+        note.setObjectName("muted")
+        note.setWordWrap(True)
+        f1.addRow("", note)
+        self.rb_path = QLineEdit(" / ".join(s.rekordbox_folder_path))
+        self.rb_path.setToolTip("Where your playlists appear in rekordbox, under “rekordbox xml”. "
+                                "Use / for a folder inside a folder")
+        f1.addRow("Folder in rekordbox", self.rb_path)
         self.watch = QPlainTextEdit("\n".join(s.watch_folders))
         self.watch.setFixedHeight(60)
         f1.addRow("Watch folders\n(one per line)", self.watch)
@@ -197,7 +206,17 @@ class SettingsPage(QWidget):
         if gone and QMessageBox.question(self, "Folder not found", "These watch folders don't exist right now:\n\n"
                                          + "\n".join(gone) + "\n\nSave anyway?") != QMessageBox.Yes:
             return
+        old = Path(s.library_root).expanduser()
+        if Path(root).expanduser() != old:
+            if self.svc.db.scalar("SELECT COUNT(*) FROM library") and QMessageBox.question(
+                    self, "New music folder", f"New songs will go to:\n{root}\n\nThe songs you already have stay in "
+                    f"{s.library_root} and keep working, also in rekordbox. The rekordbox file moves with the new folder, "
+                    "so choose it again in rekordbox's preferences after your next “Send to Rekordbox”.\n\n"
+                    "Change the folder?") != QMessageBox.Yes:
+                return
+            s.previous_library_roots = [r for r in dict.fromkeys([str(old), *s.previous_library_roots]) if r != root]
         s.library_root = root
+        s.rekordbox_folder_path = [x.strip() for x in self.rb_path.text().split("/") if x.strip()] or ["CrateDigger"]
         s.watch_folders = watch
         s.existing_collection = [x.strip() for x in self.existing.toPlainText().splitlines() if x.strip()]
         s.filename_pattern = self.pattern.text().strip() or "{artist} - {title}"

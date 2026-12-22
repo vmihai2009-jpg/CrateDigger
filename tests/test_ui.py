@@ -189,3 +189,38 @@ def test_downloads_page(win, monkeypatch):
     assert page.count.text().startswith("1 running · 1 stopped")
     win._show_counts()
     assert "(1)" in win.nav.item(3).text() and "1 downloading" in win.dl_lbl.text()
+
+
+def test_library_edits_and_rekordbox(win, files, app, monkeypatch):
+    from cratedigger.core import rekordbox
+    page, svc = win.library, win.svc
+    win.review.approve_all()
+    files()
+    win.goto("library")
+    asked = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question",
+                        lambda *a: (asked.append(a[1]), QtWidgets.QMessageBox.Yes)[1])
+    path = lambda: svc.db.scalar("SELECT library_path FROM library WHERE track_id=1")  # noqa: E731
+    monkeypatch.setattr("cratedigger.core.library.write_tags", lambda *a: None)
+
+    def edit(col, value):
+        page.proxy.setData(page.proxy.index([r["track_id"] for r in library_view_rows(page)].index(1), col), value)
+        app.processEvents()
+        app.processEvents()
+    edit(3, "Fixed")
+    assert path().endswith("House/Artist 0 - Fixed.flac") and not asked
+    edit(1, "Afro")
+    assert path().endswith("Afro/Artist 0 - Fixed.flac") and asked == ["New folder"]
+    svc.export_rekordbox()
+    edit(1, "House")
+    assert asked == ["New folder", "Rekordbox uses these files"] and "House" in path()
+    for _ in range(5):
+        win.tick()
+    QtCore.QThreadPool.globalInstance().waitForDone(5000)
+    app.processEvents()
+    assert "House" in open(rekordbox.xml_path(svc.settings)).read() and not svc.export_is_stale()
+
+
+def library_view_rows(page):
+    from cratedigger.ui.common import visible_rows
+    return visible_rows(page.proxy)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit, QMenu, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from ..core import library as lib
@@ -35,6 +35,56 @@ LIB_COLS = [
         color=lambda r: None if r.get("exists") else theme.BAD, width=300),
 ]
 
+def folder_names(svc) -> list[str]:
+    """Library folders to choose from: those with a genre rule, and any others in use."""
+    names = [r[0] for r in svc.settings.genre_rules]
+    used = [r[0] for r in svc.db.q("SELECT DISTINCT genre_folder FROM library ORDER BY 1") if r[0]]
+    return list(dict.fromkeys([*names, *used, "Unsorted"]))
+
+
+def confirm_move(parent, svc, library_ids: list[int]) -> bool:
+    """Rekordbox finds songs by where the file is, so ask before moving files it knows."""
+    known = rekordbox.files_rekordbox_knows(svc.db, library_ids)
+    return not known or QMessageBox.question(
+        parent, "Rekordbox uses these files",
+        f"{len(known)} of these songs {'was' if len(known) == 1 else 'were'} sent to rekordbox. Moving the file means "
+        "that rekordbox shows the old entry as missing (use its Relocate command, or import the song again).\n\n"
+        "Move anyway?") == QMessageBox.Yes
+
+
+def send_to_rekordbox(parent, svc) -> None:
+    """Write the one rekordbox file. The steps in rekordbox are explained the first time only."""
+    first = not rekordbox.exported_before(svc.settings)
+    try:
+        res = svc.export_rekordbox()
+    except Exception as e:
+        QMessageBox.critical(parent, "Export failed", str(e))
+        return
+    if not res["tracks"]:
+        QMessageBox.information(parent, "Nothing to send yet", "Your library is empty. Approve songs on the Review "
+                                "page first.")
+        return
+    where = " → ".join(["rekordbox xml", *svc.settings.rekordbox_folder_path])
+    msg = f"{res['tracks']} songs in {res['playlists']} playlists are ready for rekordbox, under {where}.\n\n"
+    steps = ("One-time setup in rekordbox:\n"
+             "1. Preferences → View → Layout: tick “rekordbox xml”.\n"
+             "2. Preferences → Advanced → Database → rekordbox xml → Imported Library: choose the file that opens in "
+             "Finder now.\n\n")
+    msg += steps if first else ""
+    msg += ("In rekordbox, click the refresh arrow next to “rekordbox xml”, then right-click a playlist → Import "
+            "Playlist. CrateDigger keeps this file up to date from now on.")
+    if res["missing_files"]:
+        msg += f"\n\n{res['missing_files']} songs were left out because their file is missing."
+    box = QMessageBox(QMessageBox.Information, "Send to rekordbox", msg, QMessageBox.Ok, parent)
+    show = None if first else box.addButton("Show setup steps", QMessageBox.HelpRole)
+    box.exec()
+    if show is not None and box.clickedButton() is show:
+        QMessageBox.information(parent, "Rekordbox setup", steps.strip() + "\n\nThe file is:\n" + res["xml"])
+        first = True
+    if first:
+        reveal_in_finder(res["xml"])
+
+
 class LibraryPage(QWidget):
     changed = Signal()
 
@@ -50,7 +100,7 @@ class LibraryPage(QWidget):
         self.root_label.setObjectName("muted")
         lay.addWidget(hbox(title, self.root_label, None))
 
-        export = QPushButton("Export for Rekordbox")
+        export = QPushButton("Send to Rekordbox")
         export.setObjectName("primary")
         export.clicked.connect(self.export)
         openf = QPushButton("Open library folder")
@@ -63,8 +113,8 @@ class LibraryPage(QWidget):
         self.count = QLabel()
         self.count.setObjectName("muted")
         lay.addWidget(hbox(export, openf, None, self.only_dups, self.text, self.count))
-        hint = QLabel("Double-click a cell to edit metadata — changes are written to the library copy only "
-                      "(and the file is moved if artist/title/folder change). Originals are never modified.")
+        hint = QLabel("Double-click a cell to edit it. The change is written into the library file; a file that was "
+                      "sent to rekordbox keeps its name, so rekordbox still finds it. Originals are never changed.")
         hint.setObjectName("muted")
         lay.addWidget(hint)
 
@@ -115,11 +165,21 @@ class LibraryPage(QWidget):
             except ValueError:
                 QMessageBox.warning(self, "Invalid BPM", "BPM must be a number")
                 return
+        if key == "genre_folder":
+            v = v or "Unsorted"
+            if v not in folder_names(self.svc) and QMessageBox.question(
+                    self, "New folder", f"There is no folder called “{v}” yet. Create it?") != QMessageBox.Yes:
+                return self.refresh_later()
+            QTimer.singleShot(0, lambda: self._move([row], v))
+            return
         try:
             lib.update_entry(self.svc.db, self.svc.settings, row["id"], {key: v})
         except Exception as e:
             QMessageBox.critical(self, "Update failed", str(e))
-        self.refresh()
+        self.refresh_later()
+
+    def refresh_later(self):
+        QTimer.singleShot(0, self.refresh)  # the cell editor is still open while its value is being saved
 
     def menu(self, pos):
         rows = selected_rows(self.view, self.proxy)
@@ -128,57 +188,55 @@ class LibraryPage(QWidget):
         m = QMenu(self)
         m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["library_path"]))
         if rows[0]["source_path"]:
-            m.addAction("Reveal original source", lambda: reveal_in_finder(rows[0]["source_path"]))
+            m.addAction("Show the original download", lambda: reveal_in_finder(rows[0]["source_path"]))
         fm = m.addMenu("Move to folder")
-        for f in [r[0] for r in self.svc.settings.genre_rules] + ["Unsorted"]:
+        for f in folder_names(self.svc):
             fm.addAction(f, lambda f=f: self._move(rows, f))
-        m.addAction("Re-write tags", lambda: self._retag(rows))
+        m.addAction("Write the tags again", lambda: self._retag(rows))
         m.addSeparator()
-        m.addAction("Remove from library (keep file)", lambda: self._remove(rows, False))
-        m.addAction("Remove and delete library copy…", lambda: self._remove(rows, True))
+        m.addAction(f"Remove from library{f' ({len(rows)})' if len(rows) > 1 else ''}…", lambda: self._remove(rows))
         m.exec(self.view.viewport().mapToGlobal(pos))
 
     def _move(self, rows, folder):
+        rows = [r for r in rows if r["genre_folder"] != folder]
+        if not rows or not confirm_move(self, self.svc, [r["id"] for r in rows]):
+            self.refresh()
+            return
         for r in rows:
             try:
                 lib.update_entry(self.svc.db, self.svc.settings, r["id"], {"genre_folder": folder})
             except Exception as e:
                 QMessageBox.critical(self, "Move failed", str(e))
+                break
         self.refresh()
+        self.changed.emit()
 
     def _retag(self, rows):
         for r in rows:
             try:
                 lib.update_entry(self.svc.db, self.svc.settings, r["id"], {"artist": r["artist"]})
-                lib.write_tags(Path(r["library_path"]), {"artist": r["artist"], "title": r["title"], "album": r["album"],
-                                                         "genre": r["genre"], "bpm": r["bpm"], "key": r["musical_key"],
-                                                         "isrc": r["isrc"], "label": r["label"], "year": r["year"]})
             except Exception as e:
                 QMessageBox.critical(self, "Tagging failed", str(e))
+                break
         self.refresh()
 
-    def _remove(self, rows, delete):
-        if delete and QMessageBox.question(
-                self, "Delete library copies",
-                f"Delete {len(rows)} file(s) from the CrateDigger library folder?\n\nOnly the library copies are "
-                "deleted; the original source files are not touched. This cannot be undone.") != QMessageBox.Yes:
+    def _remove(self, rows):
+        n = len(rows)
+        known = rekordbox.files_rekordbox_knows(self.svc.db, [r["id"] for r in rows])
+        text = (f"Remove {n} song{'s' if n != 1 else ''} from your library?\n\nThe library copy goes to the Trash. "
+                "The original download stays where it is, and the song waits on the Review page again.")
+        if known:
+            text += (f"\n\n{len(known)} of them may be in your rekordbox collection. Rekordbox will show "
+                     "them as missing.")
+        if QMessageBox.question(self, "Remove from library", text) != QMessageBox.Yes:
             return
-        for r in rows:
-            lib.remove_entry(self.svc.db, self.svc.settings, r["id"], delete_copy=delete)
+        try:
+            self.svc.remove_from_library([r["id"] for r in rows])
+        except Exception as e:
+            QMessageBox.critical(self, "Not removed", str(e))
         self.refresh()
         self.changed.emit()
 
     def export(self):
-        try:
-            res = rekordbox.export(self.svc.db, self.svc.settings)
-        except Exception as e:
-            QMessageBox.critical(self, "Export failed", str(e))
-            return
-        msg = (f"Exported {res['tracks']} tracks and {len(res['playlists'])} playlists.\n\n{res['xml']}\n\n"
-               "In rekordbox: Preferences → Advanced → Database → rekordbox xml → Imported Library: choose this "
-               "file. Then show “rekordbox xml” in the tree (Preferences → View → Layout) and import the "
-               "CrateDigger playlists. M3U8 playlists are also in the M3U8 folder next to it.")
-        if res["missing_files"]:
-            msg += f"\n\n{res['missing_files']} library entries were skipped because their file is missing."
-        QMessageBox.information(self, "Rekordbox export", msg)
-        reveal_in_finder(res["xml"])
+        send_to_rekordbox(self, self.svc)
+        self.refresh()

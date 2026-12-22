@@ -273,13 +273,7 @@ def test_auto_approve_mode(tmp_path):
     svc.analyze_candidate(cand["id"])
     assert db.scalar("SELECT COUNT(*) FROM library") == 1
     assert db.scalar("SELECT status FROM tracks") == "in_library"
-    # Per-playlist export + review page
-    from cratedigger.core.rekordbox import export_playlist
     from cratedigger.core.review import write_report
-    res = export_playlist(db, settings, 1)
-    assert res["copied"] == 1 and (tmp_path / "Tracks" / "p" / "Mala, Spen G - Anti War Dub.flac").exists()
-    xml = (tmp_path / "Tracks" / "CrateDigger_rekordbox.xml").read_text()
-    assert '<NODE Type="0" Name="mihai"' in xml and '<NODE Type="0" Name="Tracks"' in xml and 'Name="p" Type="1"' in xml
     assert "In library" in write_report(svc, 1).read_text()
     plugin.unloaded_notification()
 
