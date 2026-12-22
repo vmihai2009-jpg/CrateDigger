@@ -154,7 +154,7 @@ def write_tags(path: Path, meta: dict) -> None:
 
 
 # --------------------------------------------------------------------------- approve
-def _scanned_recently(lf, src: Path) -> bool:
+def scanned_recently(lf, src: Path) -> bool:
     """The analysis found this exact content clean, less than a day ago and with the current virus definitions."""
     from .audio_analysis import sha1_file
     from .security import definitions_changed_at
@@ -176,7 +176,7 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
     from .db import dumps, loads
     from .security import ScanResult, scan_file
     sec = ScanResult("clean", engine=(loads(lf["av_detail"], {}) or {}).get("engine") or "") \
-        if _scanned_recently(lf, src) else scan_file(src)
+        if scanned_recently(lf, src) else scan_file(src)
     db.exec("UPDATE local_files SET av_status=?, av_detail=? WHERE id=?",
             (sec.status, dumps({"threats": sec.threats, "notes": sec.notes, "engine": sec.engine}), lf["id"]))
     if sec.status != "clean":

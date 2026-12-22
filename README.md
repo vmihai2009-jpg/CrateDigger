@@ -95,9 +95,10 @@ button always does the next step for the playlist you are looking at.
    (public domain, Creative Commons, explicit permission…). The plugin refuses downloads without it. The **Downloads**
    page shows every file, why it stopped if it did, and lets you cancel it or try another copy.
 4. **Review**: finished files are virus-scanned and checked (real codec and bitrate, length, sound spectrum). Listen,
-   approve or reject; Space, A and R do the same from the keyboard, and **Undo** takes the last step back. **Approve all
-   that pass** adds only files without warnings. A file you approve by hand is added even with warnings, but never if
-   the virus scan stops it. Songs without a clear match are under **Choose a copy**. **Find files I already have** looks
+   approve or reject; Space, A and R do the same from the keyboard, and **Undo** takes the last step back. While
+   a song plays, ← and → jump 30 seconds, and the next song starts as soon as you decide. **Approve all** adds the whole
+   list, even files with warnings, but never one the virus scan stops. **Approve only those that pass** leaves files
+   with warnings for you. Songs without a clear match are under **Choose a copy**. **Find files I already have** looks
    in your downloads folders and existing music, without changing anything there.
 5. Approved songs are copied to the one music folder, `~/Music/CrateDigger/<Genre>/<Artist - Title>.<ext>`, and tagged
    (artist, title, album, genre, BPM, key, ISRC, label, year). The original file is not changed.

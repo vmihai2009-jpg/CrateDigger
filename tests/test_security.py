@@ -117,3 +117,58 @@ def test_daily_update_happens_before_search(tmp_path, monkeypatch):
     db.exec("INSERT INTO tracks(title, artists, duration_ms) VALUES ('Alma','JottaFrank',208744)")
     s.queue_search([1])
     assert order == ["update", "search"]
+
+
+def test_batch_scan(tmp_path, monkeypatch):
+    """Many files take one ClamAV run; only an explicit OK for an unchanged file counts."""
+    monkeypatch.setattr(security, "_batch_clean", {})
+    monkeypatch.setattr(security, "definitions_changed_at", lambda: 0.0)
+    calls = tmp_path / "calls"
+    exe = tmp_path / "clam"
+    exe.write_text(f"""#!/bin/sh
+echo run >> '{calls}'
+rc=0
+for f in "$@"; do case "$f" in
+  --*) ;;
+  *bad*) echo "$f: Eicar FOUND"; rc=1;;
+  *broken*) echo "$f: Can't access file ERROR"; rc=2;;
+  *silent*) ;;
+  *) echo "$f: OK";;
+esac; done
+exit $rc
+""")
+    exe.chmod(0o755)
+    monkeypatch.setattr(security, "engine_info", lambda refresh=False: EngineInfo(
+        True, engine=str(exe), version="1", db_version="1", db_age_days=0))
+    runs = lambda: len(calls.read_text().splitlines())  # noqa: E731
+    names = ["a.mp3", "b: OK.mp3", "bad.mp3", "broken.mp3", "silent.mp3", "line\nbreak.mp3"]
+    f = {n: tmp_path / n for n in names}
+    for p in f.values():
+        p.write_bytes(b"ID3" + bytes(80))
+    assert security.scan_ahead(list(f.values())) == 2 and runs() == 1
+    assert scan_file(f["a.mp3"]).safe and scan_file(f["b: OK.mp3"]).safe and runs() == 1
+    assert scan_file(f["bad.mp3"]).status == "infected" and runs() == 2     # the others are scanned by themselves
+    assert scan_file(f["broken.mp3"]).status == "error" and runs() == 3
+    assert "silent.mp3" not in str(security._batch_clean) and "break" not in str(security._batch_clean)
+    f["a.mp3"].write_bytes(b"ID3" + bytes(81))                              # changed since: scanned again
+    scan_file(f["a.mp3"])
+    assert runs() == 4
+    monkeypatch.setattr(security, "definitions_changed_at", lambda: security.time.time() + 1)
+    scan_file(f["b: OK.mp3"])                                               # newer virus definitions: scanned again
+    assert runs() == 5
+
+
+@pytest.mark.skipif(not security._which("clamscan"), reason="ClamAV not installed")
+def test_batch_scan_with_real_clamav(tmp_path, monkeypatch):
+    import hashlib
+    monkeypatch.setattr(security, "_batch_clean", {})
+    files = [tmp_path / n for n in ("one ü.txt", "two.txt", "bad.txt")]
+    for p in files:
+        p.write_text(f"plain text in {p.name}\n" * 20)
+    raw = files[2].read_bytes()
+    (tmp_path / "t.hdb").write_text(f"{hashlib.md5(raw).hexdigest()}:{len(raw)}:Test.Bad\n")
+    exe = tmp_path / "clam"
+    exe.write_text(f"#!/bin/sh\nexec '{security._which('clamscan')}' -d '{tmp_path}/t.hdb' \"$@\"\n")
+    exe.chmod(0o755)
+    monkeypatch.setattr(security, "engine_info", lambda refresh=False: EngineInfo(True, engine=str(exe)))
+    assert security.scan_ahead(files) == 2 and str(files[2]) not in security._batch_clean
