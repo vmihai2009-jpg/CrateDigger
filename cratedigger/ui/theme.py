@@ -12,11 +12,6 @@ WARN = "#F2B33D"
 BAD = "#F2553D"
 INFO = "#4DB3F2"
 
-STATUS_COLORS = {
-    "new": MUTED, "queued": INFO, "searching": INFO, "review": WARN, "missing": BAD, "failed": BAD,
-    "selected": "#C99BF2", "downloading": INFO, "downloaded": "#C99BF2", "in_library": OK,
-}
-
 QSS = f"""
 * {{ font-family: ".AppleSystemUIFont", "Helvetica Neue"; font-size: 12px; color: {TEXT}; }}
 QMainWindow, QWidget#central, QStackedWidget > QWidget {{ background: {BG}; }}

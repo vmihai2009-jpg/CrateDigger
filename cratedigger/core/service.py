@@ -14,6 +14,7 @@ from .audio_analysis import analyze_file
 from .bridge import NicotineBridge
 from .csv_import import ImportResult, import_csv
 from .db import Database, dumps, loads
+from .genres import UNSORTED, genre_folder_for
 from .matching import TrackRef, score_candidate
 from .quality import AUDIO_EXTS, assess_reported
 from .security import name_risks, scan_file, update_signatures_if_new_day
@@ -70,8 +71,33 @@ class Service:
         return n
 
     # ================================================================ import
-    def import_csv(self, path: str | Path, name: str | None = None) -> ImportResult:
-        return import_csv(self.db, path, self.settings, name)
+    def import_csv(self, path: str | Path, name: str | None = None, reuse_playlist: bool = True) -> ImportResult:
+        """Import a playlist. One with the same name gets the new songs, unless reuse_playlist is off."""
+        return import_csv(self.db, path, self.settings, name, reuse_playlist)
+
+    def playlist_named(self, name: str) -> int | None:
+        return self.db.scalar("SELECT id FROM playlists WHERE name=? ORDER BY id LIMIT 1", (name,))
+
+    def rename_playlist(self, playlist_id: int, name: str) -> None:
+        self.db.exec("UPDATE playlists SET name=? WHERE id=?", (name, playlist_id))
+
+    def delete_playlist(self, playlist_id: int) -> dict:
+        """Delete a playlist, with the tracks that are in no other playlist (see remove_tracks). Files stay."""
+        tids = [r[0] for r in self.db.q("SELECT track_id FROM playlist_tracks WHERE playlist_id=?", (playlist_id,))]
+        res = self.remove_tracks(tids, playlist_id)
+        self.db.exec("DELETE FROM playlists WHERE id=?", (playlist_id,))
+        return res
+
+    def sort_unsorted(self) -> int:
+        """Apply the genre rules to tracks without a folder that are not in the library yet."""
+        n = 0
+        for t in self.db.q("SELECT id, genres FROM tracks WHERE COALESCE(genre_folder, '') IN ('', ?) AND "
+                           "status!='in_library' AND COALESCE(genres, '')!=''", (UNSORTED,)):
+            folder = genre_folder_for(t["genres"], self.settings.genre_rules)
+            if folder != UNSORTED:
+                self.db.exec("UPDATE tracks SET genre_folder=? WHERE id=?", (folder, t["id"]))
+                n += 1
+        return n
 
     def import_inbox(self) -> list[tuple[str, ImportResult | str]]:
         """Import every playlist CSV another app (Minapp) dropped in the inbox folder, then move it to inbox/done
@@ -978,7 +1004,7 @@ class Service:
         t = self.db.one("SELECT status FROM tracks WHERE id=?", (track_id,))
         if t is None or t["status"] not in ("review", "selected"):
             return False
-        c = self.best_download_candidate(track_id, self.settings.auto_min_score)
+        c = self.best_download_candidate(track_id, self.settings.auto_min_score, picked_by_hand=False)
         if c is None:
             return False
         if self.authorization_for(c["id"]) is None:
@@ -1022,19 +1048,24 @@ class Service:
             log.info("Auto mode: file %s not approved: %s", local_file_id, e)
 
     # ================================================================ bulk download
-    def best_download_candidate(self, track_id: int, min_score: int = 85, exclude_users: set | None = None):
-        """Best Soulseek candidate to fetch for a track: high match, no security/version problems, best quality."""
+    def best_download_candidate(self, track_id: int, min_score: int = 85, exclude_users: set | None = None,
+                                picked_by_hand: bool = True):
+        """Best Soulseek candidate to fetch for a track: high match, no security/version problems, best quality.
+        A copy the user chose counts whatever its score (unless picked_by_hand is off), but never a dangerous one."""
         # The same file from another sharer (dup_of) counts too: it is the best replacement when the first one fails.
         rows = self.db.q("""SELECT * FROM candidates WHERE track_id=? AND source='soulseek'
-                            AND state IN ('new','selected') AND score>=? ORDER BY (state='selected') DESC,
+                            AND state IN ('new','selected') AND (score>=? OR (state='selected' AND ?))
+                            ORDER BY (state='selected') DESC,
                             score DESC, quality_tier ASC, (dup_of IS NULL) DESC, free_slot DESC, queue_len ASC,
                             upload_speed DESC""",
-                         (track_id, min_score))
+                         (track_id, min_score, picked_by_hand))
         # Prefer regular sharers over accounts named after websites (promo/repost bots), at equal eligibility.
-        rows = sorted(rows, key=lambda r: bool(_WEBSITE_USER.search(r["username"] or "")))
+        rows = sorted(rows, key=lambda r: r["state"] != "selected" and bool(_WEBSITE_USER.search(r["username"] or "")))
         for r in rows:
             flags = loads(r["flags"], []) or []
-            if any(f.startswith("SECURITY") or f.startswith("private") or "implies only" in f for f in flags):
+            chosen = r["state"] == "selected" and picked_by_hand
+            if any(f.startswith("SECURITY") or not chosen and (f.startswith("private") or "implies only" in f)
+                   for f in flags):
                 continue
             if exclude_users and r["username"] in exclude_users:
                 continue
@@ -1050,7 +1081,7 @@ class Service:
         for tid in dict.fromkeys(track_ids):
             status = self.db.scalar("SELECT status FROM tracks WHERE id=?", (tid,))
             if status in ("downloading", "downloaded", "in_library"):
-                skip({"downloading": "already downloading", "downloaded": "downloaded, waiting for your approval",
+                skip({"downloading": "already downloading", "downloaded": "waiting for your approval",
                       "in_library": "already in the library"}[status])
             elif (c := self.best_download_candidate(tid)) is not None:
                 plan.append((tid, c))

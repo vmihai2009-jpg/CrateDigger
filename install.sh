@@ -58,7 +58,7 @@ if [ ! -f "$CLAM_ETC/freshclam.conf" ] && [ -f "$CLAM_ETC/freshclam.conf.sample"
   sed 's/^Example/#Example/' "$CLAM_ETC/freshclam.conf.sample" > "$CLAM_ETC/freshclam.conf"
 fi
 say "Downloading the latest virus signatures"
-freshclam || note "Couldn't download virus signatures right now. CrateDigger's Dashboard will remind you; run 'freshclam' in Terminal later."
+freshclam || note "Couldn't download virus signatures right now. CrateDigger will remind you; run 'freshclam' in Terminal later."
 
 # ------------------------------------------------------------------------------------------------- 3. Nicotine+
 NICO_APP="/Applications/Nicotine+.app"
@@ -118,7 +118,7 @@ cat <<'DONE'
       1. In Nicotine+, log in (or create a free Soulseek account when it asks).
       2. In Nicotine+, open Preferences > Plugins, tick "CrateDigger Bridge", and close the window.
 
-    Then use CrateDigger. The dot on its Dashboard turns green when it can talk to Nicotine+.
+    Then use CrateDigger. The dot at the bottom left turns green when it can talk to Nicotine+.
 
 DONE
 open "$NICO_APP" 2>/dev/null || true

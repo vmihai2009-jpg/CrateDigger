@@ -40,6 +40,7 @@ SET_COLS = [
 class SetPage(QWidget):
     changed = Signal()
     playlist_created = Signal(int)
+    back = Signal()
     partial = Signal(object)  # tracks found so far, sent from the analysis thread
 
     def __init__(self, svc, parent=None):
@@ -52,14 +53,16 @@ class SetPage(QWidget):
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 12)
         lay.setSpacing(8)
-        title = QLabel("Analyse a set")
+        title = QLabel("Add a playlist from a DJ set")
         title.setObjectName("h1")
         intro = QLabel("Paste a link to a DJ set or mix (YouTube, SoundCloud, Mixcloud…) or pick an audio file. "
                        "CrateDigger reads any tracklist in the description and comments, and listens to the set "
                        "to recognise the tracks. Then add the ones you want to a playlist and download them as usual.")
         intro.setWordWrap(True)
         intro.setObjectName("muted")
-        lay.addWidget(title)
+        back = QPushButton("← Playlists")
+        back.clicked.connect(self.back.emit)
+        lay.addWidget(hbox(back, title, None))
         lay.addWidget(intro)
 
         self.url = QLineEdit()
@@ -116,7 +119,7 @@ class SetPage(QWidget):
         add_all.clicked.connect(lambda: self.add(selected_only=False))
         self.count = QLabel()
         self.count.setObjectName("muted")
-        lay.addWidget(hbox(self.count, None, QLabel("New playlist"), self.name, add_sel, add_all))
+        lay.addWidget(hbox(self.count, None, QLabel("Playlist"), self.name, add_sel, add_all))
 
     # ------------------------------------------------------------ running
     def pick_file(self):
@@ -240,8 +243,8 @@ class SetPage(QWidget):
         tracks = [sa.SetTrack(**{k: r[k] for k in sa.SetTrack.__dataclass_fields__}) for r in rows]
         pid, added, reused = sa.add_to_playlist(self.svc.db, self.svc.settings, name, tracks)
         self.changed.emit()
-        QMessageBox.information(self, "Playlist created",
-                                f"Playlist ‘{name}’ created with {len(tracks)} tracks ({added} new, {reused} you "
-                                "already had).\n\nIt opens on the Playlist page now: use ‘Search all new’ to find "
-                                "them on Soulseek, then download as usual.")
+        QMessageBox.information(self, "Added to your playlists",
+                                f"The playlist ‘{name}’ has these {len(tracks)} tracks ({added} new, {reused} you "
+                                "already had).\n\nIt opens now: press the green button to look for them "
+                                "on Soulseek.")
         self.playlist_created.emit(pid)

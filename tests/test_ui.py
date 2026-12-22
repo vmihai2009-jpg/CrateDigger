@@ -25,6 +25,7 @@ def win(app, tmp_path, monkeypatch):
     from cratedigger.core import config, security
     from cratedigger.ui.main_window import MainWindow
     monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "inbox")
+    monkeypatch.setattr(config, "APP_DIR", tmp_path)
     monkeypatch.setattr(security, "signatures_updated_today", lambda: True)
     svc = Service(Database(tmp_path / "u.sqlite3"),
                   Settings(library_root=str(tmp_path / "lib"), watch_folders=[], check_updates=False),
@@ -56,9 +57,9 @@ def test_actions_use_only_the_rows_on_screen(win, monkeypatch):
     monkeypatch.setattr(win.svc, "download_plan", lambda tids: (asked.append(tids), ([], {}))[1])
     monkeypatch.setattr(win.svc, "queue_search", lambda ids, **k: (asked.append(ids), 0)[1])
     monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a: None)
-    page.bulk_download()
+    page.download_ready()
     page.search_new()
-    assert [len(x) for x in asked] == [11, 10]
+    assert [len(x) for x in asked] == [1, 10]
 
 
 def test_refresh_keeps_selection_and_sorting(win, app):
@@ -162,7 +163,7 @@ def test_review_updates_while_open(win, files):
     win.tick()
     win.tick()
     assert win.review.tproxy.rowCount() == 3 and win.review.track_id == 2
-    assert "(3)" in win.nav.item(4).text()
+    assert "(3)" in win.nav.item(2).text()
 
 
 def test_blank_library_folder_is_refused(win, monkeypatch):
@@ -188,7 +189,7 @@ def test_downloads_page(win, monkeypatch):
     page.b_cancel.click()
     assert page.count.text().startswith("1 running · 1 stopped")
     win._show_counts()
-    assert "(1)" in win.nav.item(3).text() and "1 downloading" in win.dl_lbl.text()
+    assert "(1)" in win.nav.item(1).text() and "1 downloading" in win.dl_lbl.text()
 
 
 def test_library_edits_and_rekordbox(win, files, app, monkeypatch):
@@ -224,3 +225,122 @@ def test_library_edits_and_rekordbox(win, files, app, monkeypatch):
 def library_view_rows(page):
     from cratedigger.ui.common import visible_rows
     return visible_rows(page.proxy)
+
+
+def test_main_button_follows_the_work(win, monkeypatch):
+    page, svc = win.playlist, win.svc
+    win.goto("playlist")
+    page.show_playlist(1)
+    seen = []
+
+    def now(sql=None):
+        if sql:
+            svc.db.exec(sql)
+            page.refresh()
+        seen.append(page.main.text())
+    now()
+    now("UPDATE tracks SET status='searching' WHERE status='new'")
+    now("UPDATE tracks SET status='missing' WHERE status='searching'")
+    now("UPDATE tracks SET status='downloaded' WHERE status='review'")
+    now("UPDATE tracks SET status='in_library' WHERE status='downloaded'")
+    now("UPDATE tracks SET status='in_library'")
+    assert seen == ["Search for 32 new songs", "Searching, 32 to go…", "Download 8…", "Review 8", "Search again for 32",
+                    "Send to Rekordbox"]
+    svc.db.exec("UPDATE tracks SET status='new'")
+    page.refresh()
+    assert page.main.text() == "Get this playlist" and "40 not searched" in page.summary.text()
+    win.goto("review:choose")
+    assert win.stack.currentWidget() is win.review and win.review._scope == "choose"
+
+
+def test_failed_download_is_visible(win):
+    page = win.playlist
+    win.svc.db.exec("UPDATE candidates SET state='abandoned', dl_status='File not shared.', dl_failed_at=1 WHERE id=1")
+    page.refresh()
+    from cratedigger.ui.playlist import plain_status
+    assert plain_status(page.model.rows[0]) == "Download failed"
+    assert page.model.data(page.model.index(0, 1), Qt.ToolTipRole) == "This person no longer shares the file"
+
+
+def test_permission_starts_empty(win):
+    from cratedigger.ui.review import BulkAuthorizeDialog
+    plan, _ = win.svc.download_plan([1, 2])
+    dlg = BulkAuthorizeDialog(win.svc, plan, win)
+    dlg.confirm.setChecked(True)
+    assert not dlg.basis.currentData() and not dlg.ok.isEnabled()
+    dlg.basis.setCurrentIndex(3)
+    assert dlg.ok.isEnabled() and dlg.answer()[0]
+
+
+def test_import_again_updates_the_playlist(win, tmp_path, monkeypatch):
+    csv = tmp_path / "Sunday.csv"
+    csv.write_text("Track Name,Artist Name(s),Genres\nOne,A,house\n")
+    win.playlist.import_files([str(csv)])
+    assert win.playlist.playlist_box.currentText() == "Sunday (1)"
+    csv.write_text("Track Name,Artist Name(s),Genres\nOne,A,house\nTwo,B,techno\n")
+    said = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "exec", lambda self: 0)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "clickedButton", lambda self: self.buttons()[0])
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a: said.append(a[2]))
+    win.playlist.import_files([str(csv)])
+    assert win.playlist.playlist_box.currentText() == "Sunday (2)" and "1 new songs, 1 you had" in said[0]
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a: QtWidgets.QMessageBox.Yes)
+    win.playlist.delete_playlist()
+    assert win.svc.playlist_named("Sunday") is None
+    assert win.svc.db.scalar("SELECT COUNT(*) FROM tracks") == 40
+
+
+def test_settings_rules_and_reload(win, tmp_path, monkeypatch):
+    from cratedigger.core import config
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "s.json")
+    said = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a: said.append(a[2]))
+    svc, page = win.svc, win.settings_page
+    svc.db.exec("UPDATE tracks SET genres='bossa nova', genre_folder='Unsorted' WHERE id=1")
+    svc.settings.auto_note = "changed elsewhere"
+    win.goto("settings")
+    page.refresh()
+    assert page.auto_note.text() == "changed elsewhere"
+    page.rules._append("Bossa", "bossa nova, mpb")
+    page.rules.table.setCurrentCell(page.rules.table.rowCount() - 1, 0)
+    page.rules.move_row(-1)
+    page.refresh()
+    assert not page.unsaved.isHidden()
+    page.save()
+    assert svc.settings.genre_rules[-2] == ["Bossa", ["bossa nova", "mpb"]] and "1 unsorted" in said[0]
+    assert svc.db.scalar("SELECT genre_folder FROM tracks WHERE id=1") == "Bossa"
+
+
+def test_window_layout_is_remembered(win):
+    from cratedigger.ui.main_window import MainWindow
+    win.library.view.setColumnWidth(2, 333)
+    win._save_layout()
+    again = MainWindow(win.svc)
+    again.timer.stop()
+    again.inbox_timer.stop()
+    assert again.library.view.columnWidth(2) == 333
+    again.close()
+    again.deleteLater()
+
+
+def test_first_run_starts_in_settings(win):
+    assert win.stack.currentWidget() is win.settings_page  # the plugin is not installed in this test
+
+
+def test_virus_update_can_be_skipped(win, app, monkeypatch):
+    import threading
+    from cratedigger.core import security
+    from cratedigger.ui.common import needs_fresh_av
+    monkeypatch.setattr(security, "_skip_until", 0.0)
+    monkeypatch.setattr(security, "signatures_updated_today", lambda: False)
+    hold, ran = threading.Event(), []
+    monkeypatch.setattr(security, "update_signatures_if_new_day",
+                        lambda: (hold.wait(5), security.UpdateResult(True, True, ""))[1])
+    needs_fresh_av(lambda self: ran.append(1))(win)
+    app.processEvents()
+    win.findChild(QtWidgets.QProgressDialog).canceled.emit()  # the button
+    assert ran == [1] and security._skip_until > 0
+    hold.set()
+    QtCore.QThreadPool.globalInstance().waitForDone(5000)
+    app.processEvents()
+    assert ran == [1]  # not a second time when the update finishes

@@ -1,7 +1,6 @@
-"""Automatic review: pick the best match per track and write a reference report.
+"""A report of what was chosen for each track of a playlist, for later reference.
 
-Selecting is not downloading: the chosen candidate is marked 'selected'; downloads still need an authorisation
-basis recorded by the user (bulk dialog). The report is a self-contained HTML page saved in the
+The report is a self-contained HTML page saved in the
 library's _Reports folder, so the decision can be checked later (Spotify preview link, chosen file, alternatives, flags).
 """
 from __future__ import annotations
@@ -11,7 +10,7 @@ import logging
 from datetime import datetime
 from pathlib import Path
 
-from .db import Database, loads
+from .db import loads
 
 log = logging.getLogger(__name__)
 AUTO_SELECT_MIN = 85
@@ -21,33 +20,6 @@ def spotify_url(uri: str | None) -> str:
     if uri and uri.startswith("spotify:track:"):
         return "https://open.spotify.com/track/" + uri.rsplit(":", 1)[1]
     return ""
-
-
-def review_playlist(svc, playlist_id: int) -> dict:
-    db: Database = svc.db
-    tids = [r[0] for r in db.q("SELECT track_id FROM playlist_tracks WHERE playlist_id=? ORDER BY position", (playlist_id,))]
-    picked, manual, missing, kept = [], [], [], []
-    for tid in tids:
-        t = db.one("SELECT * FROM tracks WHERE id=?", (tid,))
-        if t["status"] in ("in_library", "downloading", "downloaded"):
-            kept.append(tid)
-            continue
-        if db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND state='selected'", (tid,)):
-            kept.append(tid)  # the user already chose; never override a manual choice
-            continue
-        best = svc.best_download_candidate(tid, AUTO_SELECT_MIN)
-        if best is not None:
-            svc.set_candidate_state(best["id"], "selected")
-            picked.append(tid)
-        elif db.scalar("SELECT COUNT(*) FROM candidates WHERE track_id=? AND score>=?", (tid, svc.settings.min_match_score)):
-            manual.append(tid)
-        else:
-            missing.append(tid)
-    log.info("Auto-review playlist %s: %d selected, %d need a manual look, %d missing, %d unchanged",
-             playlist_id, len(picked), len(manual), len(missing), len(kept))
-    report = write_report(svc, playlist_id)
-    return {"selected": len(picked), "manual": len(manual), "missing": len(missing), "unchanged": len(kept),
-            "report": str(report)}
 
 
 def _fmt_dur(s):

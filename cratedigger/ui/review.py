@@ -18,7 +18,7 @@ from ..core.text import path_parts
 from . import theme
 from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path,
                      reveal_in_finder, run_bg, score_color, selected_rows, set_rows_keep)
-from .playlist import plain_status, track_rows
+from .playlist import STATUS_COLORS as TRACK_COLORS, plain_status, status_key, track_rows
 
 log = logging.getLogger(__name__)
 
@@ -95,7 +95,7 @@ def check_text(r) -> str:
 def check_color(r):
     return {"Passed": theme.OK, "Not checked yet": theme.MUTED, "Warnings": theme.WARN, "Weak match": theme.WARN,
             "Not virus-scanned": theme.WARN}.get(check_text(r), theme.BAD) if r.get("file") \
-        else theme.STATUS_COLORS.get(r["status"])
+        else TRACK_COLORS[status_key(r)]
 
 
 LEFT_COLS = [
@@ -112,83 +112,71 @@ def _score(r):
     return r["file"]["score"] if r.get("file") else r["best_score"]
 
 
-class AuthorizeDialog(QDialog):
-    def __init__(self, cand, track, parent=None):
+class PermissionDialog(QDialog):
+    """Downloads need a recorded reason why the user may have these recordings. Nothing is filled in beforehand."""
+
+    def __init__(self, intro: str, n: int, parent=None):
         super().__init__(parent)
-        self.setWindowTitle("Authorise download")
-        self.setMinimumWidth(520)
+        self.setWindowTitle("Download")
+        self.setMinimumWidth(620)
         lay = QVBoxLayout(self)
-        info = QLabel(
+        info = QLabel(intro)
+        info.setWordWrap(True)
+        info.setTextFormat(Qt.RichText)
+        lay.addWidget(info)
+        form = QFormLayout()
+        self.basis = QComboBox()
+        self.basis.addItem("— choose —", "")
+        for b in AUTH_BASES:
+            self.basis.addItem(b, b)
+        self.note = QLineEdit()
+        self.note.setPlaceholderText("Licence link, permission, receipt… (recommended)")
+        form.addRow("Why you may have " + ("it" if n == 1 else "them"), self.basis)
+        form.addRow("Note", self.note)
+        lay.addLayout(form)
+        self.confirm = QCheckBox("I confirm I have permission to obtain "
+                                 + ("this recording" if n == 1 else f"these {n} recordings"))
+        lay.addWidget(self.confirm)
+        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.ok = bb.addButton("Download" if n == 1 else f"Download {n} songs", QDialogButtonBox.AcceptRole)
+        self.ok.setObjectName("primary")
+        self.confirm.toggled.connect(self._update)
+        self.basis.currentIndexChanged.connect(self._update)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self._update()
+
+    def _update(self, *_):
+        self.ok.setEnabled(self.confirm.isChecked() and bool(self.basis.currentData()))
+
+    def answer(self) -> tuple[str, str]:
+        return self.basis.currentData(), self.note.text().strip()
+
+
+class AuthorizeDialog(PermissionDialog):
+    def __init__(self, cand, track, parent=None):
+        super().__init__(
             f"<b>{html.escape(track['artists'].replace(';', ', '))} — {html.escape(track['title'])}</b><br>"
             f"<span style='color:{theme.MUTED}'>{html.escape(cand['path'])}<br>shared by "
-            f"{html.escape(cand['username'] or '')}</span><br><br>"
-            "Discovery and download are separate steps. CrateDigger only queues a download after you record "
-            "<b>why you are permitted</b> to obtain this recording (public domain, Creative Commons, explicit "
-            "permission from the rights holder or uploader, …). The basis is stored with the file.")
-        info.setWordWrap(True)
-        info.setTextFormat(Qt.RichText)
-        lay.addWidget(info)
-        form = QFormLayout()
-        self.basis = QComboBox()
-        self.basis.addItems(AUTH_BASES)
-        self.note = QLineEdit()
-        self.note.setPlaceholderText("Licence URL, permission reference, receipt… (recommended)")
-        form.addRow("Basis", self.basis)
-        form.addRow("Evidence / note", self.note)
-        lay.addLayout(form)
-        self.confirm = QCheckBox("I confirm I have permission to obtain this recording")
-        lay.addWidget(self.confirm)
-        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
-        self.ok = bb.addButton("Authorise & queue in Nicotine+", QDialogButtonBox.AcceptRole)
-        self.ok.setObjectName("primary")
-        self.ok.setEnabled(False)
-        self.confirm.toggled.connect(self.ok.setEnabled)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
+            f"{html.escape(cand['username'] or '')}</span>", 1, parent)
 
 
-class BulkAuthorizeDialog(QDialog):
-    """One authorisation, recorded per file, for several downloads."""
+class BulkAuthorizeDialog(PermissionDialog):
+    """One permission, recorded per file, for several downloads."""
 
     def __init__(self, svc, plan, parent=None, left_out: str = ""):
-        super().__init__(parent)
-        self.setWindowTitle("Authorise downloads")
-        self.setMinimumWidth(640)
-        lay = QVBoxLayout(self)
         items = []
-        for tid, c in plan[:40]:
+        for tid, c in plan[:20]:
             t = svc.db.one("SELECT artists, title FROM tracks WHERE id=?", (tid,))
-            items.append(f"<tr><td>{html.escape(t['artists'].replace(';', ', '))} — {html.escape(t['title'])}</td>"
-                         f"<td style='color:{theme.MUTED}'>{html.escape(_quality(c))} · {c['score']} · "
+            items.append(f"<tr><td>{html.escape(t['artists'].replace(';', ', '))} — {html.escape(t['title'])}&nbsp;&nbsp;</td>"
+                         f"<td style='color:{theme.MUTED}'>{html.escape(_quality(c))} · match {c['score']} · from "
                          f"{html.escape(c['username'] or '')}</td></tr>")
-        more = f"<br>…and {len(plan) - 40} more" if len(plan) > 40 else ""
-        info = QLabel(
-            f"<b>{len(plan)} downloads</b> (best match per track)<table>{''.join(items)}</table>{more}<br>"
-            + (f"<b>Left out:</b><br>{html.escape(left_out).replace(chr(10), '<br>')}<br><br>" if left_out else "") +
-            "Discovery and download are separate steps. Record <b>why you are permitted</b> to obtain these "
-            "recordings. The basis is stored with every file.")
-        info.setWordWrap(True)
-        info.setTextFormat(Qt.RichText)
-        lay.addWidget(info)
-        form = QFormLayout()
-        self.basis = QComboBox()
-        self.basis.addItems(AUTH_BASES)
-        self.note = QLineEdit()
-        self.note.setPlaceholderText("Licence URL, permission reference, receipt… (recommended)")
-        form.addRow("Basis", self.basis)
-        form.addRow("Evidence / note", self.note)
-        lay.addLayout(form)
-        self.confirm = QCheckBox(f"I confirm I have permission to obtain all {len(plan)} recordings listed")
-        lay.addWidget(self.confirm)
-        bb = QDialogButtonBox(QDialogButtonBox.Cancel)
-        ok = bb.addButton(f"Authorise && queue {len(plan)} in Nicotine+", QDialogButtonBox.AcceptRole)
-        ok.setObjectName("primary")
-        ok.setEnabled(False)
-        self.confirm.toggled.connect(ok.setEnabled)
-        bb.accepted.connect(self.accept)
-        bb.rejected.connect(self.reject)
-        lay.addWidget(bb)
+        more = f"…and {len(plan) - 20} more<br>" if len(plan) > 20 else ""
+        super().__init__(
+            f"<b>The best copy of {len(plan)} song{'s' if len(plan) != 1 else ''}</b><table>{''.join(items)}</table>{more}"
+            + (f"<br><b>Left out:</b><br>{html.escape(left_out).replace(chr(10), '<br>')}" if left_out else ""),
+            len(plan), parent)
 
 
 VIEWS = [("files", "Files to approve"), ("choose", "Choose a copy"), ("missing", "Not found"), ("all", "All tracks")]
@@ -233,7 +221,7 @@ class ReviewPage(QWidget):
             b.clicked.connect(lambda _=False, k=key: self.set_scope(k))
         self.tabs["files"].setChecked(True)
         self.scan_btn = QPushButton("Find files I already have")
-        self.scan_btn.setToolTip("Look through your watch folders (Settings) for songs that match your playlists. "
+        self.scan_btn.setToolTip("Look through your downloads folders and the music you already have (see Settings) for songs that match your playlists. "
                                  "Nothing there is changed; matches appear under “Files to approve”.")
         self.scan_btn.clicked.connect(lambda: self.scan())
         lay.addWidget(hbox(title, None, *self.tabs.values(), None, self.scan_btn))
@@ -340,7 +328,8 @@ class ReviewPage(QWidget):
     def _scope_of(r) -> str:
         if r["file"]:
             return "files"
-        return {"review": "choose", "selected": "choose", "missing": "missing", "failed": "missing"}.get(r["status"], "")
+        return {"choose": "choose", "missing": "missing", "dl_failed": "choose" if r["best_score"] else "missing"}.get(
+            status_key(r), "")
 
     def refresh(self):
         if not self._rescored:
@@ -678,7 +667,7 @@ class ReviewPage(QWidget):
         dlg = AuthorizeDialog(c, t, self)
         if dlg.exec() != QDialog.Accepted:
             return
-        self.svc.authorize(c["id"], dlg.basis.currentText(), dlg.note.text().strip())
+        self.svc.authorize(c["id"], *dlg.answer())
         try:
             self.svc.request_download(c["id"])
         except Exception as e:
@@ -708,7 +697,7 @@ class ReviewPage(QWidget):
         folders = list(self.svc.settings.watch_folders) + list(self.svc.settings.existing_collection)
         folders = [f for f in folders if f and Path(f).expanduser().is_dir()]
         if not folders:
-            QMessageBox.information(self, "No folders", "Add the folders to look in under Settings → Watch folders.")
+            QMessageBox.information(self, "No folders", "Add the folders to look in under Settings → Folders.")
             return
         self.scan_btn.setEnabled(False)
 

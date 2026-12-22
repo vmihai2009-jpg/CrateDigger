@@ -308,27 +308,33 @@ def needs_fresh_av(method):
     def wrapper(self, *args, **kwargs):
         from PySide6.QtWidgets import QMessageBox, QProgressDialog
 
-        from ..core.security import signatures_updated_today, update_signatures_if_new_day
+        from ..core.security import signatures_updated_today, skip_updates, update_signatures_if_new_day
         if signatures_updated_today():
             return method(self, *args, **kwargs)
-        dlg = QProgressDialog("Updating virus definitions before fetching tracks…\n(first time today)", None, 0, 0, self)
+        dlg = QProgressDialog("Updating virus definitions before fetching tracks…\n(first time today)", "Continue without waiting", 0, 0, self)
         dlg.setWindowTitle("CrateDigger")
         dlg.setMinimumDuration(0)
-        dlg.setCancelButton(None)
         dlg.setWindowModality(Qt.WindowModal)
         dlg.show()
 
-        def done(res):
+        waiting = [True]
+
+        def go_on(problem: str = ""):
+            if not waiting:
+                return  # the user went on already
+            waiting.clear()
             dlg.close()
-            if not res.ok:
-                QMessageBox.warning(self, "Virus definitions not updated", res.message)
+            if problem:
+                skip_updates(1)  # files are still scanned, with the definitions there are; try again in an hour
+                QMessageBox.warning(self, "Virus definitions not updated", problem)
             method(self, *args, **kwargs)
 
-        def fail(msg):
-            dlg.close()
-            QMessageBox.warning(self, "Virus definitions not updated", msg)
-            method(self, *args, **kwargs)
-
-        self._av_worker = run_bg(update_signatures_if_new_day, on_done=done, on_fail=fail)
+        def skip():
+            if waiting:
+                skip_updates(1)
+                go_on()
+        dlg.canceled.connect(skip)
+        self._av_worker = run_bg(update_signatures_if_new_day, on_done=lambda res: go_on("" if res.ok else res.message),
+                                 on_fail=go_on)
 
     return wrapper

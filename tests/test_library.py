@@ -119,3 +119,78 @@ def test_settings_keep_the_rekordbox_folder(tmp_path, monkeypatch):
     assert Settings.load().rekordbox_folder_path == ["CrateDigger"]
     (tmp_path / "CrateDigger_rekordbox.xml").write_text("x")
     assert Settings.load().rekordbox_folder_path == ["mihai", "Tracks"]
+
+
+def test_genre_rules_grow_only_if_untouched(tmp_path, monkeypatch):
+    monkeypatch.setattr(config, "SETTINGS_PATH", tmp_path / "s.json")
+    save = lambda rules: (tmp_path / "s.json").write_text(json.dumps({"genre_rules": rules}))  # noqa: E731
+    save(config._RULES_UNTIL_0_4_9)
+    s = Settings.load()
+    assert s.rules_extended and s.genre_rules == config.DEFAULT_GENRE_RULES
+    save([["Mine", ["x"]]])
+    s = Settings.load()
+    assert not s.rules_extended and s.genre_rules == [["Mine", ["x"]]]
+
+
+@pytest.mark.parametrize("genres,folder", [
+    ("deep house", "House"), ("uk drill", "Hip-Hop"), ("electronic", "Electronic"), ("electropop", "Pop"),
+    ("hardcore punk", "Rock"), ("nu disco", "Disco and Funk"), ("dub techno", "Techno"), ("drum and bass", "Drum and Bass"),
+    ("electro house", "Electro"), ("polka", "Unsorted")])
+def test_default_genre_folders(genres, folder):
+    from cratedigger.core.genres import genre_folder_for
+    assert genre_folder_for(genres, config.DEFAULT_GENRE_RULES) == folder
+
+
+def test_import_again_keeps_what_is_known(lb, tmp_path):
+    f = tmp_path / "x.csv"
+    f.write_text("Track URI,Track Name,Artist Name(s),Genres,Duration (ms),Record Label\n"
+                 "spotify:track:1,Song,X;Y,house,200000,Lab\n")
+    pid = lb.import_csv(f).playlist_id
+    tid = lb.db.scalar("SELECT id FROM tracks WHERE title='Song'")
+    lb.db.exec("UPDATE tracks SET genre_folder='Mine' WHERE id=?", (tid,))
+    # no Spotify link, other artist order, no label; a longer version is another song
+    f.write_text("Track Name,Artist Name(s),Genres,Duration (ms)\nsong,Y;X,techno,201000\nSong,X;Y,,400000\n")
+    res = lb.import_csv(f)
+    assert (res.playlist_id, res.added, res.updated) == (pid, 1, 1)
+    t = lb.db.one("SELECT * FROM tracks WHERE id=?", (tid,))
+    assert (t["genre_folder"], t["label"], t["spotify_uri"]) == ("Mine", "Lab", "spotify:track:1")
+    assert [r[0] for r in lb.db.q("SELECT position FROM playlist_tracks WHERE playlist_id=? ORDER BY 1", (pid,))] == [0, 2]
+
+
+def test_one_virus_scan_for_an_unchanged_file(lb, tmp_path, monkeypatch):
+    from cratedigger.core import security
+    from cratedigger.core.audio_analysis import sha1_file
+    from cratedigger.core.service import now
+    scans = []
+    monkeypatch.setattr(security, "scan_file", lambda p: (scans.append(p), security.ScanResult("infected", ["x"]))[1])
+    monkeypatch.setattr(security, "definitions_changed_at", lambda: changed[0])
+    changed = [0.0]
+    f = tmp_path / "n.mp3"
+    f.write_text("fresh")
+    lb.db.exec("INSERT INTO tracks(id, title, artists, status) VALUES (9,'N','N','downloaded')")
+    lb.db.exec("INSERT INTO local_files(id, track_id, path, sha1, av_status, analyzed_at) VALUES (9,9,?,?,'clean',?)",
+               (str(f), sha1_file(f), now()))
+    lid = lb.approve(9)
+    assert not scans
+    lib.remove_entry(lb.db, lb.settings, lid)
+    changed[0] = 9e12                 # newer virus definitions: scan again
+    with pytest.raises(lib.SecurityBlocked):
+        lb.approve(9)
+    changed[0] = 0.0
+    lb.db.exec("UPDATE local_files SET av_status='clean'")
+    f.write_text("changed")           # other content: scan again
+    with pytest.raises(lib.SecurityBlocked):
+        lb.approve(9)
+    assert len(scans) == 2
+
+
+def test_a_copy_picked_by_hand_is_downloaded(lb):
+    lb.db.exec("INSERT INTO tracks(id, title, artists, status) VALUES (9,'N','N','selected')")
+    for i, (score, flags) in enumerate(((95, "[]"), (60, "[]"))):
+        lb.db.exec("INSERT INTO candidates(id, track_id, source, username, path, score, flags) VALUES (?,9,'soulseek','u',?,?,?)",
+                   (90 + i, f"p{i}", score, flags))
+    lb.set_candidate_state(91, "selected")
+    assert lb.best_download_candidate(9)["id"] == 91
+    assert lb.best_download_candidate(9, 90, picked_by_hand=False)["id"] == 90  # automatic mode keeps its minimum
+    lb.db.exec("UPDATE candidates SET flags='[\"SECURITY: x\"]' WHERE id=91")
+    assert lb.best_download_candidate(9)["id"] == 90

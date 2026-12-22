@@ -12,6 +12,8 @@ import logging
 import os
 import shutil
 import subprocess
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import library_roots
@@ -152,6 +154,16 @@ def write_tags(path: Path, meta: dict) -> None:
 
 
 # --------------------------------------------------------------------------- approve
+def _scanned_recently(lf, src: Path) -> bool:
+    """The analysis found this exact content clean, less than a day ago and with the current virus definitions."""
+    from .audio_analysis import sha1_file
+    from .security import definitions_changed_at
+    if lf["av_status"] != "clean" or not lf["sha1"] or not lf["analyzed_at"]:
+        return False
+    at = datetime.strptime(lf["analyzed_at"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    return time.time() - at < 86400 and at > definitions_changed_at() and sha1_file(src) == lf["sha1"]
+
+
 def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | None = None,
             allow_duplicate: bool = False) -> int:
     lf = db.one("SELECT * FROM local_files WHERE id=?", (local_file_id,))
@@ -160,10 +172,11 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
     src = Path(lf["path"])
     if not src.exists():
         raise LibraryError(f"source file no longer exists: {src}")
-    # Mandatory virus/malware gate: re-scan now (the file may have changed since analysis).
-    from .db import dumps
-    from .security import scan_file
-    sec = scan_file(src)
+    # Mandatory virus/malware gate: scan again, unless this very content was scanned clean today already.
+    from .db import dumps, loads
+    from .security import ScanResult, scan_file
+    sec = ScanResult("clean", engine=(loads(lf["av_detail"], {}) or {}).get("engine") or "") \
+        if _scanned_recently(lf, src) else scan_file(src)
     db.exec("UPDATE local_files SET av_status=?, av_detail=? WHERE id=?",
             (sec.status, dumps({"threats": sec.threats, "notes": sec.notes, "engine": sec.engine}), lf["id"]))
     if sec.status != "clean":

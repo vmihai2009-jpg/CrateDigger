@@ -27,7 +27,7 @@ NICOTINE_DOWNLOADS = NICOTINE_DATA / "downloads"
 
 # Genre folders, checked in order: the first rule whose keywords match one of the
 # track's Spotify genres wins. Edit in settings.json to taste.
-DEFAULT_GENRE_RULES: list[list] = [
+_RULES_UNTIL_0_4_9: list[list] = [
     ["Drum and Bass", ["drum and bass", "liquid funk", "neurofunk", "jump up", "dnb"]],
     ["Jungle", ["jungle", "ragga jungle"]],
     ["UK Garage", ["uk garage", "speed garage", "2-step", "bassline", "future garage"]],
@@ -36,6 +36,19 @@ DEFAULT_GENRE_RULES: list[list] = [
     ["Electro", ["electro", "electro house", "electroclash"]],
     ["Techno", ["techno", "dub techno", "minimal techno", "hard techno"]],
     ["House", ["house", "deep house", "tech house", "disco house"]],
+]
+DEFAULT_GENRE_RULES: list[list] = _RULES_UNTIL_0_4_9 + [
+    ["Hardcore", ["hardcore", "gabber", "happy hardcore", "frenchcore", "hardstyle"]],
+    ["Trance", ["trance", "progressive trance", "psytrance"]],
+    ["Hip-Hop", ["hip hop", "hip-hop", "rap", "trap", "drill", "grime", "boom bap"]],
+    ["R&B and Soul", ["r&b", "rnb", "soul", "neo soul", "motown"]],
+    ["Disco and Funk", ["disco", "nu disco", "funk", "boogie", "italo disco"]],
+    ["Reggae", ["reggae", "dancehall", "ska", "roots reggae", "rocksteady"]],
+    ["Latin", ["latin", "reggaeton", "salsa", "cumbia", "bachata", "baile funk", "funk carioca"]],
+    ["Ambient", ["ambient", "downtempo", "drone", "chillout", "trip hop"]],
+    ["Rock", ["rock", "metal", "punk", "indie rock", "post-punk", "post-hardcore", "hardcore punk", "grunge"]],
+    ["Pop", ["pop", "dance pop", "electropop", "synthpop", "indie pop"]],
+    ["Electronic", ["electronic", "electronica", "edm", "idm", "indie dance"]],
 ]
 
 
@@ -63,6 +76,7 @@ class Settings:
     # Updates: check GitHub Releases at start-up; a version the user chose to skip is not offered again.
     check_updates: bool = True
     skipped_update: str = ""
+    rules_extended = False  # set by load() when the genre rules just grew (not saved: no type annotation)
 
     @classmethod
     def load(cls) -> "Settings":
@@ -73,6 +87,9 @@ class Settings:
                 for k, v in data.items():
                     if hasattr(s, k):
                         setattr(s, k, v)
+                if s.genre_rules == _RULES_UNTIL_0_4_9:  # never edited: take the longer list
+                    s.genre_rules = [list(r) for r in DEFAULT_GENRE_RULES]
+                    s.rules_extended = True
                 if "rekordbox_folder_path" not in data and (Path(s.playlist_export_root) / "CrateDigger_rekordbox.xml").exists():
                     s.rekordbox_folder_path = ["mihai", "Tracks"]  # the default until 0.4.8: keep the playlists in place
             except (OSError, ValueError):

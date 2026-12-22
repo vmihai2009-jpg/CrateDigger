@@ -20,7 +20,7 @@ Applications folder and open when it finishes. Then, one time only:
 4. In **Nicotine+**, log in (or create a free Soulseek account when it asks).
 5. In **Nicotine+**, open **Preferences → Plugins**, tick **CrateDigger Bridge**, and close the window.
 
-The dot on CrateDigger's Dashboard turns green when everything is connected. To update later, CrateDigger offers
+The dot at the bottom left of CrateDigger turns green when everything is connected. To update later, CrateDigger offers
 new versions by itself; running the line above again also works and keeps your library and settings.
 
 > **Heads-up: VPN safety switch.** The CrateDigger Bridge plugin only lets Nicotine+ connect to Soulseek while
@@ -54,7 +54,7 @@ After installing ClamAV, create its updater config once and download the virus s
 cp "$(brew --prefix)/etc/clamav/freshclam.conf.sample" "$(brew --prefix)/etc/clamav/freshclam.conf" && sed -i '' 's/^Example/#Example/' "$(brew --prefix)/etc/clamav/freshclam.conf" && freshclam
 ```
 
-Run `freshclam` regularly (the Dashboard warns when signatures are more than 7 days old).
+Run `freshclam` regularly (CrateDigger warns when signatures are more than 7 days old).
 
 ```bash
 ./scripts/setup.sh
@@ -66,10 +66,13 @@ This creates `.venv`, installs four dependencies (PySide6-Essentials, mutagen, r
 
 ## Connect Nicotine+ (one time)
 
-1. CrateDigger → Dashboard → **Install bridge plugin** (copies `nicotine_plugin/cratedigger_bridge` into
+1. CrateDigger → Settings → **Install plugin** (copies `nicotine_plugin/cratedigger_bridge` into
    `~/.local/share/nicotine/plugins/`).
 2. Nicotine+ → Preferences → Plugins → enable **CrateDigger Bridge**.
-3. Make sure Nicotine+ is logged in. The Dashboard dot turns green.
+3. Make sure Nicotine+ is logged in. The dot at the bottom left turns green.
+
+When an update of CrateDigger brings a newer plugin, the bottom bar says so: Settings → **Update plugin**, then untick
+and tick the plugin in Nicotine+.
 
 CrateDigger never sees your Soulseek password; searches run through your existing Nicotine+ session.
 
@@ -81,24 +84,31 @@ imports them within seconds (or at launch), moves them to `inbox/done/`, and a p
 
 ## Workflow
 
-1. **Playlist → Import CSV** (Exportify-style Spotify export). Tracks are de-duplicated by Spotify URI/ISRC,
-   assigned a genre folder, and given a search query (editable by double-click).
-2. **Search all new** / **Search selected**. Searches are paced (default one every 6 s) and collected for 30 s
-   each. If nothing good comes back, the next fallback query is tried automatically (e.g. without the remix
-   name, then title only). **Retry missing/failed** re-queues those tracks.
-3. **Search results**: every candidate gets a match score with an explanation. Select / reject manually.
-4. **Authorise & download…**: a download is only queued in Nicotine+ after you record the basis on which you
-   may obtain the recording (public domain, Creative Commons, explicit permission…). The plugin itself
-   refuses download requests without an authorisation. Discovery and download stay separate.
-5. Finished downloads are **analysed automatically** (codec, real bitrate, sample rate, duration, spectral cutoff).
-   Files you obtained elsewhere: **Library → Scan folders** matches files in your watch folders (default:
-   Nicotine+ downloads) to tracks, read-only. Then **Analyse file**.
-6. **Approve → library** copies the file to `~/Music/CrateDigger/<Genre>/<Artist - Title>.<ext>` and writes
-   tags (artist, title, album, genre, BPM, key, ISRC, label, year) **to the copy only**.
-7. **Library → Export for Rekordbox** writes `~/Music/CrateDigger/_Rekordbox/CrateDigger.xml` plus M3U8
-   playlists (per genre folder and per imported Spotify playlist). In rekordbox: Preferences → Advanced →
-   Database → *rekordbox xml* → choose the file; the playlists appear under “rekordbox xml”.
-   rekordbox's own database is never touched.
+There are five pages: **Playlists**, **Downloads**, **Review**, **Library** and **Settings**. On Playlists, the green
+button always does the next step for the playlist you are looking at.
+
+1. **Add playlist**: Spotify CSV files (Exportify-style; you can also drop them on the window) or the tracks heard in a DJ
+   set. Adding a playlist with the same name again updates it.
+2. **Get this playlist** searches Soulseek for every song. Searches are paced (one every 6 s by default) and collected
+   for 30 s each. If nothing good comes back, other search words are tried.
+3. **Download N…** fetches the best copy of every song that was found. You first record why you may have these recordings
+   (public domain, Creative Commons, explicit permission…). The plugin refuses downloads without it. The **Downloads**
+   page shows every file, why it stopped if it did, and lets you cancel it or try another copy.
+4. **Review**: finished files are virus-scanned and checked (real codec and bitrate, length, sound spectrum). Listen,
+   approve or reject; Space, A and R do the same from the keyboard, and **Undo** takes the last step back. **Approve all
+   that pass** adds only files without warnings. A file you approve by hand is added even with warnings, but never if
+   the virus scan stops it. Songs without a clear match are under **Choose a copy**. **Find files I already have** looks
+   in your downloads folders and existing music, without changing anything there.
+5. Approved songs are copied to the one music folder, `~/Music/CrateDigger/<Genre>/<Artist - Title>.<ext>`, and tagged
+   (artist, title, album, genre, BPM, key, ISRC, label, year). The original file is not changed.
+6. **Send to Rekordbox** writes `~/Music/CrateDigger/_Rekordbox/CrateDigger.xml` with every playlist and a “By genre”
+   folder (and the same as M3U8 files). From then on the file is kept up to date. In rekordbox: Preferences → Advanced →
+   Database → *rekordbox xml* → choose the file; the playlists appear under “rekordbox xml”. rekordbox's own database is
+   never touched. Once a song was sent, its file keeps its name, so rekordbox still finds it.
+7. For a USB stick: More → **Copy playlist to a folder or USB stick…**
+
+Up to version 0.4.8 a playlist could be exported to `~/Tracks/<playlist>/`. Those files stay, and songs exported that way
+keep that location in the rekordbox file, so their cues and grids are kept.
 
 ## Matching
 
@@ -114,11 +124,11 @@ Score 0–100 = 38 % artist + 38 % title + 24 % duration, minus version penaltie
   is longer (extended?) or shorter (edit?).
 * For local files the ISRC tag is checked against Spotify's: equal = near-certain, different = −25.
 
-Nothing is accepted automatically; a score is a ranking aid, approval is always manual.
+A score is a ranking aid. Nothing is accepted without you, unless you turn on automatic mode in Settings.
 
 ## Quality checks
 
-Search results show what the sharer's client **reports** (bitrate, length, sample rate, bit depth), labelled as
+The Review page shows what the sharer's client **reports** (bitrate, length, sample rate, bit depth), labelled as
 unverified, and cross-checked against file size (e.g. “reported 320 kbps but size implies ~128”).
 After download, the real file is verified:
 
@@ -141,15 +151,16 @@ There is no override.
    documents and HTML are rejected; an embedded Windows executable anywhere in the file is rejected; symlinks and
    bundles are rejected. A file that fails is never parsed further.
 3. **ClamAV** signature scan (`clamdscan` if the daemon is running, otherwise `clamscan`).
-4. **At approval** the file is re-scanned, in case it changed since analysis.
+4. **At approval** the file is scanned again, unless exactly the same content was scanned clean within the last day with
+   the current virus definitions.
 
-Without ClamAV installed, files show as `UNSCANNED` and cannot be approved. Infected or suspicious files are
-left where they are (CrateDigger never deletes your files); the Results page tells you which ones to delete.
+Without ClamAV installed, files show as “Not virus-scanned” and cannot be approved. Infected or suspicious files are
+left where they are (CrateDigger never deletes your files); the Review page shows which ones.
 
 ## Data & logs
 
 * Database, settings, logs, bridge channel: `~/Library/Application Support/CrateDigger/`
-* Logs: `…/CrateDigger/logs/cratedigger.log` (also visible in the app's Activity page)
+* Logs: `…/CrateDigger/logs/cratedigger.log` (also under Settings → Show activity log)
 * Library: `~/Music/CrateDigger/` (configurable in Settings)
 
 Source files (your collection, Nicotine+ downloads) are only ever read. Library writes never overwrite an
@@ -161,7 +172,7 @@ existing file.
 cratedigger/core/   security (malware checks + ClamAV), csv_import, text (normalise/versions/queries), matching, quality (reported),
                     audio_analysis (ffprobe/ffmpeg/FFT), bridge (file IPC), service (workflow),
                     library (copy/tag/dupes), rekordbox (XML/M3U8), db (SQLite, WAL)
-cratedigger/ui/     PySide6 pages: dashboard, playlist, results, library, activity, settings
+cratedigger/ui/     PySide6 pages: playlist, set_page, downloads, review, library_view, misc_pages (settings), connections
 nicotine_plugin/    cratedigger_bridge — runs inside Nicotine+
 tests/              pytest; nicotine_harness.py loads the plugin against the installed Nicotine+ code
 ```
