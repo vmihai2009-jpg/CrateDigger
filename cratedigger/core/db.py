@@ -101,6 +101,7 @@ CREATE TABLE IF NOT EXISTS candidates (
     dl_place INTEGER,               -- place in the sharer's queue
     dl_hidden INTEGER DEFAULT 0,    -- taken off the Downloads page by the user
     dl_requested_at TEXT,
+    dl_finished_at REAL,            -- when the file arrived (Unix time)
     local_path TEXT,
     found_at TEXT DEFAULT (datetime('now')),
     UNIQUE (track_id, source, username, path)
@@ -166,6 +167,7 @@ CREATE TABLE IF NOT EXISTS library (
     codec TEXT, bitrate INTEGER, sample_rate INTEGER, duration_s REAL, size INTEGER, sha1 TEXT,
     tags_written INTEGER DEFAULT 0,
     approved_at TEXT DEFAULT (datetime('now')),
+    downloaded_at TEXT,             -- the day the file arrived, in local time (YYYY-MM-DD)
     exported_at TEXT                -- first time rekordbox was told about it: from then on the file keeps its name
 );
 """
@@ -184,10 +186,10 @@ class Database:
         """Add columns introduced after a database was created (idempotent)."""
         wanted = {
             "local_files": [("av_status", "TEXT"), ("av_detail", "TEXT")],
-            "library": [("exported_at", "TEXT")],
+            "library": [("exported_at", "TEXT"), ("downloaded_at", "TEXT")],
             "candidates": [("dl_status", "TEXT"), ("dl_percent", "INTEGER"), ("local_path", "TEXT"),
                            ("dl_failed_at", "REAL"), ("dl_request_id", "TEXT"), ("dl_place", "INTEGER"),
-                           ("dl_hidden", "INTEGER DEFAULT 0"), ("dl_requested_at", "TEXT")],
+                           ("dl_hidden", "INTEGER DEFAULT 0"), ("dl_requested_at", "TEXT"), ("dl_finished_at", "REAL")],
         }
         for table, cols in wanted.items():
             have = {r[1] for r in self.conn().execute(f"PRAGMA table_info({table})")}

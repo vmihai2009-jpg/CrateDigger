@@ -51,7 +51,7 @@ def exported_before(settings) -> bool:
 def signature(db: Database, settings) -> str:
     """Changes whenever the export would come out differently."""
     h = hashlib.sha1(json.dumps([settings.library_root, settings.rekordbox_folder_path]).encode())
-    for sql in ("SELECT id, track_id, library_path, genre_folder, artist, title, album, label, year, genre, isrc FROM "
+    for sql in ("SELECT id, track_id, library_path, genre_folder, artist, title, album, label, year, genre, isrc, downloaded_at FROM "
                 "library ORDER BY id",
                 "SELECT id, name FROM playlists ORDER BY id",
                 "SELECT pt.playlist_id, pt.track_id, pt.position FROM playlist_tracks pt JOIN library l ON "
@@ -106,7 +106,7 @@ def _export(db: Database, settings) -> dict:
                 "Album": r["album"] or "", "Genre": r["genre"] or "", "Kind": KINDS.get(p.suffix.lower(), "Audio File"),
                 "Size": str(p.stat().st_size), "TotalTime": str(int(round(r["duration_s"] or 0))),
                 "Year": r["year"] or "", "Label": r["label"] or "", "Location": location_uri(path),
-                "DateAdded": (r["approved_at"] or dt.date.today().isoformat())[:10],
+                "DateAdded": (r["downloaded_at"] or r["approved_at"] or dt.date.today().isoformat())[:10],
                 "BitRate": str(r["bitrate"] or 0), "SampleRate": str(r["sample_rate"] or 0),
                 "Comments": f"CrateDigger ISRC {r['isrc']}" if r["isrc"] else "CrateDigger"})
         return ids[path]

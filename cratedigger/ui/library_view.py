@@ -14,9 +14,10 @@ from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, is_editing, m
 LIB_COLS = [
     Col("Dup", "dup", fmt=lambda r: f"#{r['dup']}" if r.get("dup") else "", color=lambda r: theme.WARN, width=40,
         sort=lambda r: r.get("dup") or 0),
-    Col("Folder", "genre_folder", width=100, editable=True),
+    Col("Genre", "genre_folder", width=100, editable=True),
     Col("Artist", "artist", width=170, editable=True),
     Col("Title", "title", width=220, editable=True),
+    Col("Downloaded", "downloaded_at", width=84),
     Col("Album", "album", width=150, editable=True),
     Col("Label", "label", width=110, editable=True),
     Col("Year", "year", width=44, editable=True),
@@ -36,15 +37,17 @@ LIB_COLS = [
 ]
 
 def folder_names(svc) -> list[str]:
-    """Library folders to choose from: those with a genre rule, and any others in use."""
+    """Genres to choose from: those with a rule, and any others in use."""
     names = [r[0] for r in svc.settings.genre_rules]
     used = [r[0] for r in svc.db.q("SELECT DISTINCT genre_folder FROM library ORDER BY 1") if r[0]]
     return list(dict.fromkeys([*names, *used, "Unsorted"]))
 
 
 def confirm_move(parent, svc, library_ids: list[int]) -> bool:
-    """Rekordbox finds songs by where the file is, so ask before moving files it knows."""
-    known = rekordbox.files_rekordbox_knows(svc.db, library_ids)
+    """Another genre moves a file that is still in a genre folder. Rekordbox finds songs by where the file is, so ask
+    before moving files it knows."""
+    moving = {r["id"] for r in lib.to_sort(svc.db, svc.settings)}
+    known = rekordbox.files_rekordbox_knows(svc.db, [i for i in library_ids if i in moving])
     return not known or QMessageBox.question(
         parent, "Rekordbox uses these files",
         f"{len(known)} of these songs {'was' if len(known) == 1 else 'were'} sent to rekordbox. Moving the file means "
@@ -112,7 +115,11 @@ class LibraryPage(QWidget):
         self.text.textChanged.connect(self.apply_filter)
         self.count = QLabel()
         self.count.setObjectName("muted")
-        lay.addWidget(hbox(export, openf, None, self.only_dups, self.text, self.count))
+        self.sort = QPushButton("Sort into playlist and date folders…")
+        self.sort.setToolTip("Songs added before version 0.5.2 are in genre folders. This moves them to where new songs "
+                             "go: a folder for the playlist and, in there, one for the day you downloaded them")
+        self.sort.clicked.connect(lambda: self.sort_by_date())
+        lay.addWidget(hbox(export, openf, self.sort, None, self.only_dups, self.text, self.count))
         hint = QLabel("Double-click a cell to edit it. The change is written into the library file; a file that was "
                       "sent to rekordbox keeps its name, so rekordbox still finds it. Originals are never changed.")
         hint.setObjectName("muted")
@@ -147,12 +154,14 @@ class LibraryPage(QWidget):
         set_rows_keep(self.view, self.proxy, rows)
         self.apply_filter()
         self.empty.setVisible(not rows)
+        self.sort.setVisible(bool(lib.to_sort(self.svc.db, self.svc.settings)))
 
     def apply_filter(self):
         t = self.text.text().lower()
         dups = self.only_dups.isChecked()
         self.proxy.predicate = lambda r: (not dups or r.get("dup")) and (
-            not t or t in f"{r['artist']} {r['title']} {r['album']} {r['label']} {r['genre_folder']}".lower())
+            not t or t in f"{r['artist']} {r['title']} {r['album']} {r['label']} {r['genre_folder']} "
+                    f"{r['downloaded_at']}".lower())
         self.proxy.invalidate()
         n_d = len({r["dup"] for r in self.model.rows if r.get("dup")})
         self.count.setText(f"{self.proxy.rowCount()} files" + (f" · {n_d} duplicate groups" if n_d else ""))
@@ -168,7 +177,7 @@ class LibraryPage(QWidget):
         if key == "genre_folder":
             v = v or "Unsorted"
             if v not in folder_names(self.svc) and QMessageBox.question(
-                    self, "New folder", f"There is no folder called “{v}” yet. Create it?") != QMessageBox.Yes:
+                    self, "New genre", f"There is no genre called “{v}” yet. Add it?") != QMessageBox.Yes:
                 return self.refresh_later()
             QTimer.singleShot(0, lambda: self._move([row], v))
             return
@@ -189,7 +198,7 @@ class LibraryPage(QWidget):
         m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["library_path"]))
         if rows[0]["source_path"]:
             m.addAction("Show the original download", lambda: reveal_in_finder(rows[0]["source_path"]))
-        fm = m.addMenu("Move to folder")
+        fm = m.addMenu("Set genre")
         for f in folder_names(self.svc):
             fm.addAction(f, lambda f=f: self._move(rows, f))
         m.addAction("Write the tags again", lambda: self._retag(rows))
@@ -208,6 +217,32 @@ class LibraryPage(QWidget):
             except Exception as e:
                 QMessageBox.critical(self, "Move failed", str(e))
                 break
+        self.refresh()
+        self.changed.emit()
+
+    def sort_by_date(self):
+        """Move songs from their genre folder to <playlist>/<day>. Those rekordbox knows only move if the user says so."""
+        ids = [r["id"] for r in lib.to_sort(self.svc.db, self.svc.settings)]
+        known = set(rekordbox.files_rekordbox_knows(self.svc.db, ids))
+        rest = [i for i in ids if i not in known]
+        box = QMessageBox(QMessageBox.Question, "Sort your library", f"{len(ids)} songs are still in genre folders.",
+                          QMessageBox.Cancel, self)
+        text = "They move to a folder for their playlist and, in there, one for the day you downloaded them."
+        some = None
+        if known:
+            text += (f"\n\n{len(known)} of them were sent to rekordbox. If those move, rekordbox shows them as missing "
+                     "until you use its Relocate command.")
+            if rest:
+                some = box.addButton(f"Move the other {len(rest)}", QMessageBox.AcceptRole)
+        every = box.addButton("Move all" if known else f"Move {len(ids)}", QMessageBox.AcceptRole)
+        box.setInformativeText(text)
+        box.exec()
+        if box.clickedButton() not in (every, some) or box.clickedButton() is None:
+            return
+        try:
+            lib.sort_by_date(self.svc.db, self.svc.settings, ids if box.clickedButton() is every else rest)
+        except Exception as e:
+            QMessageBox.critical(self, "Sorting stopped", str(e))
         self.refresh()
         self.changed.emit()
 

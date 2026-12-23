@@ -48,14 +48,14 @@ class ActivityLog(QDialog):
 
 
 class RulesTable(QWidget):
-    """Library folder ← Spotify genres, first match wins."""
+    """Genre ← Spotify genres, first match wins."""
 
     def __init__(self, parent=None):
         super().__init__(parent)
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Folder", "Spotify genres that go there (separated by commas)"])
+        self.table.setHorizontalHeaderLabels(["Genre", "Spotify genres that go there (separated by commas)"])
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
         self.table.setColumnWidth(0, 170)
         self.table.verticalHeader().setVisible(False)
@@ -68,7 +68,7 @@ class RulesTable(QWidget):
             b = QPushButton(text)
             b.clicked.connect(lambda: fn())
             return b
-        lay.addWidget(hbox(button("Add folder", self.add), button("Remove", self.remove),
+        lay.addWidget(hbox(button("Add genre", self.add), button("Remove", self.remove),
                            button("Move up", lambda: self.move_row(-1)), button("Move down", lambda: self.move_row(1)),
                            button("Reset to defaults", lambda: self.set_rules(DEFAULT_GENRE_RULES)), None))
 
@@ -152,7 +152,8 @@ class SettingsPage(QWidget):
         pick = QPushButton("Choose…")
         pick.clicked.connect(lambda: self._pick(self.library_root))
         f1.addRow("Music folder", hbox(self.library_root, pick))
-        f1.addRow("", muted("Every approved song is copied here, sorted into genre folders. This is the only place "
+        f1.addRow("", muted("Every approved song is copied here, in a folder for its playlist and, in there, one for the day "
+                            "you downloaded it. This is the only place "
                             "CrateDigger puts music. If you change it, songs you already have stay where they are and "
                             "keep working."))
         self.rb_path = QLineEdit()
@@ -204,10 +205,11 @@ class SettingsPage(QWidget):
                         "Everything else waits for you on the Review page."))
         lay.addWidget(g4)
 
-        g3 = QGroupBox("Genre folders")
+        g3 = QGroupBox("Genres")
         v3 = QVBoxLayout(g3)
-        v3.addWidget(muted("The first folder in the list that fits a song's Spotify genre is used. Songs that fit none "
-                           "go to “Unsorted”. Songs already in your library are not moved."))
+        v3.addWidget(muted("These are the lists under “By genre” in rekordbox. The first one that fits a song's Spotify "
+                           "genre is used; songs that fit none go to “Unsorted”. Songs already in your library keep "
+                           "their genre."))
         self.rules = RulesTable()
         v3.addWidget(self.rules)
         lay.addWidget(g3)
@@ -334,4 +336,4 @@ class SettingsPage(QWidget):
         self.load()
         self.on_saved()
         QMessageBox.information(self, "Saved", "Settings saved."
-                                + (f"\n\n{moved} unsorted songs got a genre folder." if moved else ""))
+                                + (f"\n\n{moved} unsorted songs got a genre." if moved else ""))
