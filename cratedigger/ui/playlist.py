@@ -27,6 +27,9 @@ SELECT t.*,
   EXISTS (SELECT 1 FROM candidates c WHERE c.track_id=t.id AND c.source='soulseek' AND c.flags NOT LIKE '%"SECURITY%'
      AND (c.state='selected' OR (c.state='new' AND c.score>=85 AND c.flags NOT LIKE '%"private%'
           AND c.flags NOT LIKE '%implies only%'))) AS ready,  -- same rule as Service.best_download_candidate
+  COALESCE((SELECT MAX(downloaded_at) FROM library l WHERE l.track_id=t.id),
+     (SELECT date(MAX(dl_finished_at), 'unixepoch', 'localtime') FROM candidates c WHERE c.track_id=t.id
+        AND c.state='downloaded')) AS downloaded_at,
   (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
      WHERE pt.track_id=t.id) AS playlists
 FROM tracks t
@@ -92,14 +95,15 @@ TRACK_COLS = [
         width=44, align="right"),
     Col("Key", "musical_key", fmt=lambda r: f"{camelot(r['musical_key'], r['mode'])} {key_name(r['musical_key'], r['mode'])}".strip(),
         width=64),
-    Col("Folder", "genre_folder", width=100),
+    Col("Downloaded", "downloaded_at", width=84),
+    Col("Genre", "genre_folder", width=100),
     Col("Match", "best_score", align="right", width=44, color=lambda r: score_color(r["best_score"]),
         sort=lambda r: r["best_score"] if r["best_score"] is not None else -1),
     Col("Quality", "best_tier", fmt=lambda r: TIER_LABELS.get(r["best_tier"], "") if r["best_tier"] else "", width=74,
         sort=lambda r: r["best_tier"] or 99),
     Col("Copies", "n_results", align="right", width=56, sort=lambda r: r["n_results"]),
     Col("Search words", "search_query", width=200, editable=True),
-    Col("Genres", "genres", width=180),
+    Col("Spotify genres", "genres", width=180),
     Col("Label", "label", width=120),
     Col("ISRC", "isrc", width=104),
 ]
@@ -200,7 +204,7 @@ class PlaylistPage(QWidget):
         cur = self.genre.currentData()
         self.genre.blockSignals(True)
         self.genre.clear()
-        self.genre.addItem("All folders", None)
+        self.genre.addItem("All genres", None)
         for f in folders:
             self.genre.addItem(f, f)
         self.genre.setCurrentIndex(max(0, self.genre.findData(cur)))
@@ -214,7 +218,8 @@ class PlaylistPage(QWidget):
         lo, hi = self.bpm_lo.value(), self.bpm_hi.value()
 
         def pred(r):
-            if txt and txt not in f"{r['artists']} {r['title']} {r['album']} {r['label']} {r['genres']}".lower():
+            if txt and txt not in f"{r['artists']} {r['title']} {r['album']} {r['label']} {r['genres']} " \
+                                  f"{r['downloaded_at'] or ''}".lower():
                 return False
             if g and (r["genre_folder"] or "Unsorted") != g:
                 return False
@@ -517,7 +522,7 @@ class PlaylistPage(QWidget):
         m.addAction("Search with other words…", lambda: self.custom_search(rows[0]))
         m.addAction("Copy the search words", lambda: QGuiApplication.clipboard().setText(rows[0]["search_query"] or ""))
         m.addSeparator()
-        fm = m.addMenu("Set library folder")
+        fm = m.addMenu("Set genre")
         for f in folder_names(self.svc):
             fm.addAction(f, lambda f=f: self.set_folder(rows, f))
         m.addSeparator()

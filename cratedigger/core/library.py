@@ -1,7 +1,8 @@
 """The organised CrateDigger library.
 
 Rules
-  * Approving a file COPIES it into <library_root>/<Genre>/<Artist - Title>.<ext>.
+  * Approving a file COPIES it into <library_root>/<Playlist>/<day it was downloaded>/<Artist - Title>.<ext>.
+    Up to 0.5.1 that was <library_root>/<Genre>/; those files stay until the user sorts them (sort_by_date).
     The source file is never moved, renamed, re-tagged or deleted.
   * An existing file in the library is never overwritten; a numbered name is used instead.
   * Tags are written to the library copy only.
@@ -21,6 +22,7 @@ from .db import Database
 from .text import camelot, clean_filename, key_name, norm, split_artists
 
 log = logging.getLogger(__name__)
+NO_PLAYLIST = "No playlist"
 
 
 class LibraryError(Exception):
@@ -39,10 +41,36 @@ def display_artist(artists: str) -> str:
     return ", ".join(split_artists(artists))
 
 
-def target_path(root: Path, genre_folder: str, artist: str, title: str, ext: str, pattern: str) -> Path:
+def target_path(folder: Path, artist: str, title: str, ext: str, pattern: str) -> Path:
     name = pattern.format(artist=artist, title=title)
-    folder = root / clean_filename(genre_folder or "Unsorted")
     return folder / (clean_filename(name) + "." + ext.lower().lstrip("."))
+
+
+def genre_path(root: Path, genre_folder: str | None) -> Path:
+    return root / clean_filename(genre_folder or "Unsorted")
+
+
+def filed_by_genre(row) -> bool:
+    """The file is where versions up to 0.5.1 put it: in a folder named after its genre."""
+    parent = Path(row["library_path"]).parent
+    return parent == genre_path(parent.parent, row["genre_folder"])
+
+
+def dated_folder(db: Database, root: Path, track_id: int | None, day: str) -> Path:
+    """<root>/<playlist>/<day>. A song in several playlists goes under the one that was added last."""
+    name = db.scalar("SELECT p.name FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id "
+                     "WHERE pt.track_id=? ORDER BY p.id DESC", (track_id,))
+    return root / clean_filename(name or NO_PLAYLIST) / day
+
+
+def local_day(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d")
+
+
+def download_day(db: Database, candidate_id: int | None, src: Path) -> str:
+    """The day (local time) the file arrived: noted when the download finished, else the date of the file itself."""
+    at = db.scalar("SELECT dl_finished_at FROM candidates WHERE id=?", (candidate_id,))
+    return local_day(at or src.stat().st_mtime)
 
 
 def _unique(path: Path) -> Path:
@@ -194,7 +222,8 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
     folder = genre_folder or tr["genre_folder"] or "Unsorted"
     artist = display_artist(tr["artists"])
     title = tr["title"]
-    dst = target_path(root, folder, artist, title, src.suffix, settings.filename_pattern)
+    day = download_day(db, lf["candidate_id"], src)
+    dst = target_path(dated_folder(db, root, tr["id"], day), artist, title, src.suffix, settings.filename_pattern)
     final = safe_copy(src, dst)
     year = (tr["release_date"] or "")[:4]
     genre = (tr["genres"] or "").split(",")[0].strip().title() if tr["genres"] else folder
@@ -208,11 +237,11 @@ def approve(db: Database, settings, local_file_id: int, *, genre_folder: str | N
         log.warning("tagging failed for %s: %s", final, e)
     lid = db.exec(
         """INSERT INTO library(track_id, local_file_id, library_path, source_path, genre_folder, artist, title, album,
-           label, year, bpm, musical_key, isrc, genre, codec, bitrate, sample_rate, duration_s, size, sha1, tags_written)
-           VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+           label, year, bpm, musical_key, isrc, genre, codec, bitrate, sample_rate, duration_s, size, sha1, tags_written,
+           downloaded_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
         (tr["id"], lf["id"], str(final), str(src), folder, artist, title, tr["album"], tr["label"], year,
          tr["tempo"], meta["key"], tr["isrc"], genre, lf["codec"], lf["bitrate"], lf["sample_rate"],
-         lf["duration_s"], lf["size"], lf["sha1"], tags_ok))
+         lf["duration_s"], lf["size"], lf["sha1"], tags_ok, day))
     db.exec("UPDATE tracks SET status='in_library' WHERE id=?", (tr["id"],))
     log.info("Approved %s -> %s", src, final)
     return lid
@@ -283,10 +312,10 @@ def _root_of(settings, path: Path) -> Path | None:
 
 
 def update_entry(db: Database, settings, library_id: int, changes: dict) -> None:
-    """Edit metadata (and optionally genre folder) of a library entry; re-tags and moves the library copy.
+    """Edit metadata (and optionally the genre) of a library entry; re-tags and renames the library copy.
 
     Once rekordbox knows the file, a new artist or title only changes the tags: rekordbox finds files by their path,
-    so renaming would lose its cues. Choosing another folder always moves the file."""
+    so renaming would lose its cues. Another genre moves the file only if it is still in a genre folder."""
     row = db.one("SELECT * FROM library WHERE id=?", (library_id,))
     if row is None:
         raise LibraryError("library entry not found")
@@ -301,8 +330,10 @@ def update_entry(db: Database, settings, library_id: int, changes: dict) -> None
     if root is None:
         raise LibraryError("refusing to modify a file outside the CrateDigger library")
     renamed = any(k in changes and changes[k] != row[k] for k in ("artist", "title"))
-    if changes.get("genre_folder", row["genre_folder"]) != row["genre_folder"] or (renamed and not row["exported_at"]):
-        dst = target_path(root, new["genre_folder"], new["artist"], new["title"], path.suffix, settings.filename_pattern)
+    regenred = changes.get("genre_folder", row["genre_folder"]) != row["genre_folder"] and filed_by_genre(row)
+    if regenred or (renamed and not row["exported_at"]):
+        folder = genre_path(root, new["genre_folder"]) if regenred else path.parent
+        dst = target_path(folder, new["artist"], new["title"], path.suffix, settings.filename_pattern)
         if row["exported_at"]:
             dst = dst.with_name(path.name)
         if dst != path:
@@ -319,6 +350,50 @@ def update_entry(db: Database, settings, library_id: int, changes: dict) -> None
     cols = list(changes) + (["library_path"] if new["library_path"] != row["library_path"] else [])
     db.exec(f"UPDATE library SET {', '.join(c + '=?' for c in cols)}, tags_written=1 WHERE id=?",
             [new[c] for c in cols] + [library_id])
+
+
+def to_sort(db: Database, settings) -> list:
+    """The songs that are still in a genre folder, and could move to <playlist>/<day>."""
+    return [r for r in db.q("SELECT * FROM library ORDER BY id")
+            if filed_by_genre(r) and _root_of(settings, Path(r["library_path"])) and Path(r["library_path"]).exists()]
+
+
+def sort_by_date(db: Database, settings, library_ids: list[int]) -> int:
+    """Move library files from their genre folder to <playlist>/<day it was downloaded>. The names stay the same, so
+    rekordbox can find files it knows again with its Relocate command."""
+    n = 0
+    for r in to_sort(db, settings):
+        if r["id"] not in library_ids:
+            continue
+        path = Path(r["library_path"])
+        root = _root_of(settings, path)
+        day = r["downloaded_at"] or local_day(path.stat().st_mtime)
+        dst = _unique(dated_folder(db, root, r["track_id"], day) / path.name)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        os.rename(path, dst)  # our own copy, inside the library
+        try:
+            db.exec("UPDATE library SET library_path=? WHERE id=?", (str(dst), r["id"]))
+        except Exception:
+            os.rename(dst, path)
+            raise
+        _drop_empty_folders(path.parent, root)
+        n += 1
+    log.info("Sorted %d library files by playlist and date", n)
+    return n
+
+
+def _drop_empty_folders(folder: Path, root: Path) -> None:
+    """Remove `folder` and the ones above it, inside `root`, as long as they hold nothing."""
+    root = root.resolve()
+    folder = folder.resolve()
+    while folder != root and folder.is_relative_to(root):
+        try:
+            if [p.name for p in folder.iterdir()] == [".DS_Store"]:  # only Finder's view settings
+                (folder / ".DS_Store").unlink()
+            folder.rmdir()
+        except OSError:
+            return
+        folder = folder.parent
 
 
 def move_to_trash(path: Path) -> None:
@@ -339,6 +414,7 @@ def remove_entry(db: Database, settings, library_id: int, copy: str = "keep") ->
             move_to_trash(p)
         else:
             p.unlink()
+        _drop_empty_folders(p.parent, _root_of(settings, p))
     db.exec("DELETE FROM library WHERE id=?", (library_id,))
     if row["track_id"] and not db.scalar("SELECT COUNT(*) FROM library WHERE track_id=?", (row["track_id"],)):
         db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status='in_library'", (row["track_id"],))

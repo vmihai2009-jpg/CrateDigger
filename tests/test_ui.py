@@ -1,5 +1,6 @@
 """The real window, off-screen, on made-up data."""
 import os
+from pathlib import Path
 
 import pytest
 
@@ -268,7 +269,7 @@ def test_downloads_page(win, monkeypatch):
     assert "(1)" in win.nav.item(1).text() and "1 downloading" in win.dl_lbl.text()
 
 
-def test_library_edits_and_rekordbox(win, files, app, monkeypatch):
+def test_library_edits_and_rekordbox(win, files, app, tmp_path, monkeypatch):
     from cratedigger.core import rekordbox
     page, svc = win.library, win.svc
     win.review.approve_all()
@@ -285,12 +286,18 @@ def test_library_edits_and_rekordbox(win, files, app, monkeypatch):
         app.processEvents()
         app.processEvents()
     edit(3, "Fixed")
-    assert path().endswith("House/Artist 0 - Fixed.flac") and not asked
+    assert Path(path()).parts[-3::2] == ("Friday", "Artist 0 - Fixed.flac") and not asked
+    old = tmp_path / "lib" / "House" / "Artist 0 - Fixed.flac"  # as filed by 0.5.1
+    old.parent.mkdir()
+    Path(path()).rename(old)
+    svc.db.exec("UPDATE library SET library_path=? WHERE track_id=1", (str(old),))
+    page.refresh()
+    assert not page.sort.isHidden()
     edit(1, "Afro")
-    assert path().endswith("Afro/Artist 0 - Fixed.flac") and asked == ["New folder"]
+    assert path().endswith("Afro/Artist 0 - Fixed.flac") and asked == ["New genre"]
     svc.export_rekordbox()
     edit(1, "House")
-    assert asked == ["New folder", "Rekordbox uses these files"] and "House" in path()
+    assert asked == ["New genre", "Rekordbox uses these files"] and "House" in path()
     for _ in range(5):
         win.tick()
     QtCore.QThreadPool.globalInstance().waitForDone(5000)
@@ -364,6 +371,33 @@ def test_import_again_updates_the_playlist(win, tmp_path, monkeypatch):
     win.playlist.delete_playlist()
     assert win.svc.playlist_named("Sunday") is None
     assert win.svc.db.scalar("SELECT COUNT(*) FROM tracks") == 40
+
+
+def test_sort_button_leaves_rekordbox_songs_unless_told(win, files, app, monkeypatch):
+    page, svc = win.library, win.svc
+    monkeypatch.setattr("cratedigger.core.library.write_tags", lambda *a: None)
+    win.review.approve_all()
+    files()
+    win.goto("library")
+    assert page.sort.isHidden()  # new songs are filed by date already
+    for r in svc.db.q("SELECT * FROM library"):
+        old = Path(svc.settings.library_root) / "House" / Path(r["library_path"]).name
+        old.parent.mkdir(exist_ok=True)
+        Path(r["library_path"]).rename(old)
+        svc.db.exec("UPDATE library SET library_path=? WHERE id=?", (str(old), r["id"]))
+    svc.db.exec("UPDATE library SET exported_at=datetime('now') WHERE track_id=1")
+    page.refresh()
+    in_genre = lambda: [r[0] for r in svc.db.q("SELECT track_id FROM library WHERE library_path LIKE '%/House/%'")]  # noqa
+    n = len(in_genre())
+    press = []
+    monkeypatch.setattr(QtWidgets.QMessageBox, "exec", lambda box: None)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "clickedButton",
+                        lambda box: next((b for b in box.buttons() if b.text().startswith(press[0])), None))
+    for text, left in (("Cancel", n), ("Move the other", 1), ("Move all", 0)):
+        press[:] = [text]
+        page.sort_by_date()
+        assert len(in_genre()) == left
+    assert page.sort.isHidden()
 
 
 def test_settings_rules_and_reload(win, tmp_path, monkeypatch):

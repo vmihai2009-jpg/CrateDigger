@@ -209,7 +209,9 @@ def test_bridge_roundtrip_with_real_nicotine_code(tmp_path):
     lib_id = svc.approve(lid)
     assert db.scalar("SELECT av_status FROM local_files WHERE id=?", (lid,)) == "clean"
     entry = db.one("SELECT * FROM library WHERE id=?", (lib_id,))
-    assert entry["library_path"].endswith("Dubstep/Mala, Spen G - Anti War Dub.flac")
+    lib_day = time.strftime("%Y-%m-%d", time.localtime(real.stat().st_mtime))
+    assert entry["library_path"].endswith(
+        f"/{lib_day}/Mala, Spen G - Anti War Dub.flac") and entry["downloaded_at"] == lib_day
     assert (real.stat().st_mtime_ns, real.read_bytes()[:64]) == before  # source untouched
     import mutagen
     tags = mutagen.File(entry["library_path"])

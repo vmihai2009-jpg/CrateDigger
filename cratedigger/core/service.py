@@ -60,6 +60,25 @@ class Service:
         if rekordbox.xml_path(settings).exists() and not self.db.scalar("SELECT COUNT(exported_at) FROM library"):
             self.db.exec("UPDATE library SET exported_at=datetime('now')")  # exported before 0.4.9 kept track
         self.repair_statuses()
+        self.fill_in_dates()
+
+    def fill_in_dates(self) -> None:
+        """Songs from before 0.5.2 have no download date yet: take it from the downloaded file, which nothing changes
+        after it arrived, or else from the day the song was approved."""
+        for c in self.db.q("SELECT id, local_path FROM candidates WHERE state='downloaded' AND dl_finished_at IS NULL "
+                           "AND local_path IS NOT NULL"):
+            try:
+                at = Path(c["local_path"]).stat().st_mtime
+            except OSError:
+                continue
+            self.db.exec("UPDATE candidates SET dl_finished_at=? WHERE id=?", (at, c["id"]))
+        for r in self.db.q("SELECT l.id, l.source_path, l.approved_at, f.candidate_id FROM library l LEFT JOIN "
+                           "local_files f ON f.id=l.local_file_id WHERE l.downloaded_at IS NULL"):
+            try:
+                day = lib.download_day(self.db, r["candidate_id"], Path(r["source_path"] or "/no file"))
+            except OSError:
+                day = self.db.scalar("SELECT date(?, 'localtime')", (r["approved_at"],))
+            self.db.exec("UPDATE library SET downloaded_at=? WHERE id=?", (day, r["id"]))
 
     def repair_statuses(self) -> int:
         """A track with a library entry is in the library. (Before 0.4.6 every launch replayed old download events
@@ -550,8 +569,12 @@ class Service:
                          "downloads folder' WHERE id=?", (c["id"],))
             self._settle_track(c["track_id"])
             return
-        self.db.exec("UPDATE candidates SET state='downloaded', dl_status='Finished', dl_percent=100, local_path=? WHERE id=?",
-                     (path, c["id"]))
+        try:
+            at = Path(path).stat().st_mtime  # it may have finished while CrateDigger was closed
+        except OSError:
+            at = time.time()
+        self.db.exec("UPDATE candidates SET state='downloaded', dl_status='Finished', dl_percent=100, local_path=?, "
+                     "dl_finished_at=? WHERE id=?", (path, at, c["id"]))
         self.db.exec("UPDATE tracks SET status='downloaded' WHERE id=? AND status!='in_library'", (c["track_id"],))
 
     def _download_event(self, ev: dict) -> int | None:
@@ -838,7 +861,7 @@ class Service:
         return [r[0] for t in track_ids for r in self.db.q("SELECT id FROM library WHERE track_id=?", (t,))]
 
     def set_genre_folder(self, track_ids: list[int], folder: str) -> None:
-        """Songs that are in the library already move there; the others go there when they are approved."""
+        """The genre of these tracks, also of the songs that are in the library already."""
         for t in track_ids:
             self.db.exec("UPDATE tracks SET genre_folder=? WHERE id=?", (folder, t))
         for lid in self.library_ids(track_ids):

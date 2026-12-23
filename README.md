@@ -100,13 +100,19 @@ button always does the next step for the playlist you are looking at.
    list, even files with warnings, but never one the virus scan stops. **Approve only those that pass** leaves files
    with warnings for you. Songs without a clear match are under **Choose a copy**. **Find files I already have** looks
    in your downloads folders and existing music, without changing anything there.
-5. Approved songs are copied to the one music folder, `~/Music/CrateDigger/<Genre>/<Artist - Title>.<ext>`, and tagged
-   (artist, title, album, genre, BPM, key, ISRC, label, year). The original file is not changed.
+5. Approved songs are copied to the one music folder,
+   `~/Music/CrateDigger/<Playlist>/<download date>/<Artist - Title>.<ext>`, for example
+   `Friday/2026-12-23/Mala - Changes.flac`, and tagged (artist, title, album, genre, BPM, key, ISRC,
+   label, year). The original file is not changed.
 6. **Send to Rekordbox** writes `~/Music/CrateDigger/_Rekordbox/CrateDigger.xml` with every playlist and a “By genre”
    folder (and the same as M3U8 files). From then on the file is kept up to date. In rekordbox: Preferences → Advanced →
    Database → *rekordbox xml* → choose the file; the playlists appear under “rekordbox xml”. rekordbox's own database is
    never touched. Once a song was sent, its file keeps its name, so rekordbox still finds it.
 7. For a USB stick: More → **Copy playlist to a folder or USB stick…**
+
+A song in several playlists is filed under the one you added last. Up to version 0.5.1 songs were put in genre folders.
+They stay there until you press **Sort into playlist and date folders…** in the Library. The genre is still used for the
+“By genre” lists in rekordbox. Both the Playlists and the Library page show the day each song was downloaded.
 
 Up to version 0.4.8 a playlist could be exported to `~/Tracks/<playlist>/`. Those files stay, and songs exported that way
 keep that location in the rekordbox file, so their cues and grids are kept.

@@ -207,6 +207,8 @@ class MainWindow(QMainWindow):
             sizes = data.get(key)
             if not sizes:
                 continue
+            if not isinstance(w, QSplitter) and len(sizes) != w.model().columnCount():
+                continue  # saved by a version with other columns
             if isinstance(w, QSplitter):
                 w.setSizes(sizes)
             else:

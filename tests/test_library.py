@@ -194,3 +194,58 @@ def test_a_copy_picked_by_hand_is_downloaded(lb):
     assert lb.best_download_candidate(9, 90, picked_by_hand=False)["id"] == 90  # automatic mode keeps its minimum
     lb.db.exec("UPDATE candidates SET flags='[\"SECURITY: x\"]' WHERE id=91")
     assert lb.best_download_candidate(9)["id"] == 90
+
+
+def _approve(lb, tmp_path, monkeypatch, tid, finished=None):
+    from cratedigger.core import security
+    monkeypatch.setattr(security, "scan_file", lambda p, **k: security.ScanResult("clean", [], [], "test"))
+    src = tmp_path / f"dl{tid}.mp3"
+    src.write_text(f"audio {tid}")
+    cid = lb.db.exec("INSERT INTO candidates(track_id, source, username, path, state, local_path, dl_finished_at) "
+                     "VALUES (?,'soulseek','u',?,'downloaded',?,?)", (tid, f"x{tid}", str(src), finished))
+    lf = lb.db.exec("INSERT INTO local_files(track_id, candidate_id, path, sha1) VALUES (?,?,?,?)",
+                    (tid, cid, str(src), f"s{tid}"))
+    return lb.db.one("SELECT * FROM library WHERE id=?", (lb.approve(lf),))
+
+
+def test_new_songs_go_under_playlist_and_day(lb, tmp_path, monkeypatch):
+    from datetime import datetime
+    late = datetime(2026, 12, 23, 23, 59).timestamp()  # the user's own clock counts, not UTC
+    lb.db.exec("INSERT INTO playlists(id, name) VALUES (3, 'Peak / Time')")
+    for tid in (10, 11):
+        lb.db.exec("INSERT INTO tracks(id, title, artists, genre_folder) VALUES (?,?,'B','House')", (tid, f"N{tid}"))
+    lb.db.exec("INSERT INTO playlist_tracks VALUES (1,10,9), (3,10,1)")
+    root = Path(lb.settings.library_root)
+    row = _approve(lb, tmp_path, monkeypatch, 10, late)
+    assert Path(row["library_path"]) == root / "Peak Time" / "2026-12-23" / "B - N10.mp3"
+    assert row["downloaded_at"] == "2026-12-23"
+    other = _approve(lb, tmp_path, monkeypatch, 11)
+    assert Path(other["library_path"]).parts[-3] == lib.NO_PLAYLIST
+    assert 'DateAdded="2026-12-23"' in Path(lb.export_rekordbox()["xml"]).read_text()
+    lb.set_genre_folder([10], "Techno")  # the genre is only a label now
+    assert lb.db.scalar("SELECT library_path FROM library WHERE track_id=10") == row["library_path"]
+    monkeypatch.setattr(lib, "move_to_trash", lambda p: p.unlink())
+    lb.remove_from_library([row["id"]])
+    assert not (root / "Peak Time").exists() and root.exists()
+
+
+def test_older_songs_get_a_date_and_can_be_sorted(lb, tmp_path):
+    import os
+    from datetime import datetime
+    src = tmp_path / "old.mp3"
+    src.write_text("x")
+    os.utime(src, (datetime(2026, 12, 4, 20).timestamp(),) * 2)
+    lb.db.exec("UPDATE library SET source_path=? WHERE id=1", (str(src),))
+    lb.db.exec("UPDATE library SET approved_at='2026-11-30 12:00:00', source_path='/gone.mp3' WHERE id=2")
+    lb.db.exec("UPDATE library SET downloaded_at='2026-12-01' WHERE id=3")
+    lb.fill_in_dates()
+    assert [r[0] for r in lb.db.q("SELECT downloaded_at FROM library ORDER BY id")] == \
+        ["2026-12-04", "2026-11-30", "2026-12-01"]
+    root = Path(lb.settings.library_root)
+    (root / "House" / ".DS_Store").write_text("")
+    lb.export_rekordbox()
+    assert lib.sort_by_date(lb.db, lb.settings, [1, 2]) == 2
+    assert (root / "Friday" / "2026-12-04" / "A1 - T1.mp3").exists() and (root / "House" / "A3 - T3.mp3").exists()
+    assert lb.export_is_stale()
+    assert lib.sort_by_date(lb.db, lb.settings, [1, 2, 3]) == 1
+    assert not (root / "House").exists() and not lib.to_sort(lb.db, lb.settings)

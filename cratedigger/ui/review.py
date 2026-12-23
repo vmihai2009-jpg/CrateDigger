@@ -456,7 +456,7 @@ class ReviewPage(QWidget):
         searches = self.svc.db.q("SELECT * FROM searches WHERE track_id=? ORDER BY id", (self.track_id,))
         srch = ", ".join(f"“{html.escape(s['query'])}” {s['status']} ({s['result_count']})" for s in searches) or "not searched"
         facts = [t["album"], fmt_dur((t["duration_ms"] or 0) / 1000), f"{t['tempo']:.0f} BPM" if t["tempo"] else "",
-                 t["label"], f"folder: {t['genre_folder'] or 'Unsorted'}"]
+                 t["label"], f"genre: {t['genre_folder'] or 'Unsorted'}"]
         self.header.setText(
             f"<span style='font-size:15px;font-weight:600'>{html.escape(t['artists'].replace(';', ', '))} — "
             f"{html.escape(t['title'])}</span><br><span style='color:{theme.MUTED}'>"

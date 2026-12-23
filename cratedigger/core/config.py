@@ -2,7 +2,7 @@
 
 Everything CrateDigger writes lives in one of two places:
   * APP_DIR      ~/Library/Application Support/CrateDigger  (database, logs, bridge spool)
-  * library_root ~/Music/CrateDigger by default             (organised copies of approved files)
+  * library_root ~/Music/CrateDigger by default             (approved files, in <playlist>/<download date>)
                  with _Rekordbox (the rekordbox XML + M3U8 playlists) and _Reports inside
 Source files (your existing collection, Nicotine+ downloads) are only ever read.
 """
