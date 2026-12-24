@@ -47,6 +47,8 @@ STARTED = "started.json"                # in a backup: a send or restore began a
 AFTER = "after.json"                    # in a backup: the send finished, and this is what undo() needs
 KEPT = "kept.json"                      # in a backup: never finished, and too late to put back by itself
 
+LET_GO_S = 5            # how long another program may take to close the library
+
 
 class RekordboxError(Exception):
     """Nothing was changed; the message says why, in plain words."""
@@ -94,7 +96,12 @@ class Snapshot:
     members: dict[str, set] = field(default_factory=dict)        # playlist id -> song ids
 
     def target_named(self, name: str) -> Target | None:
-        return next((t for t in self.targets if t.name.casefold() == name.casefold()), None)
+        """The playlist with this name, if there is exactly one."""
+        found = self.named(name)
+        return found[0] if len(found) == 1 else None
+
+    def named(self, name: str) -> list[Target]:
+        return [t for t in self.targets if t.name.casefold() == name.casefold()]
 
     def target(self, target_id: str | None) -> Target | None:
         return next((t for t in self.targets if t.id == target_id), None)
@@ -150,13 +157,25 @@ def is_open() -> bool:
 
 
 def _check_free(folder: Path) -> None:
-    """rekordbox must be closed, and nothing else may have its library open."""
-    if is_open():
-        raise RekordboxOpen("Rekordbox is open.")
+    """rekordbox must be closed, and nothing else may have its library open. Its helpers get a moment to let go."""
+    until = time.monotonic() + LET_GO_S
+    while True:
+        if is_open():
+            raise RekordboxOpen("Rekordbox is open.")
+        user = _used_by(folder)
+        if user is None:
+            return
+        if time.monotonic() >= until:
+            raise RekordboxOpen(f"Another app is still using the rekordbox library: {user}.")
+        time.sleep(0.5)
+
+
+def _used_by(folder: Path) -> str | None:
+    """The name of another program that has the library open."""
     try:
         out = subprocess.run(["lsof", "-F", "pc", "--", str(folder / DB)], capture_output=True, text=True, timeout=20).stdout
     except FileNotFoundError:
-        return
+        return None
     except (OSError, subprocess.TimeoutExpired):
         log.exception("cannot tell who uses the rekordbox library")
         raise RekordboxError("CrateDigger could not check whether another app is using the rekordbox library.")
@@ -165,7 +184,8 @@ def _check_free(folder: Path) -> None:
         if line[:1] == "p":
             pid = int(line[1:])
         elif line[:1] == "c" and pid != os.getpid():
-            raise RekordboxOpen(f"Another app is still using the rekordbox library: {line[1:]}.")
+            return line[1:]
+    return None
 
 
 def prepare(progress=None) -> None:
@@ -386,6 +406,15 @@ def _note_sent(db: Database, sent) -> None:
                           [(pid, i.library_id) for i in items])
             c.executemany("UPDATE library SET exported_at=COALESCE(exported_at, datetime('now')) WHERE id=? "
                           "AND library_path=?", [(i.library_id, i.path) for i in items])  # the file keeps its name now
+
+
+def note_there(db: Database, p: Plan) -> bool:
+    """Remember a playlist that is in rekordbox already, for example added by hand, as sent."""
+    items = [i for i in p.items if i.state == "there"]
+    if not items or p.target_id is None or p.adds():
+        return False
+    _note_sent(db, [(p.playlist_id, p.target_id, items)])
+    return True
 
 
 def _add(db: Database, rb, requests, use_similar: bool, expected: list[int] | None):

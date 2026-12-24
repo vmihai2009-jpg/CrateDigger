@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 
 from PySide6.QtCore import QByteArray, Qt, QTimer
 from PySide6.QtWidgets import (QHBoxLayout, QLabel, QMainWindow, QMenu, QSplitter, QStackedWidget, QTableView, QVBoxLayout,
@@ -104,6 +105,7 @@ class MainWindow(QMainWindow):
             p.changed.connect(self._mark_dirty)
 
         self._dirty = True
+        self._rest_until = 0.0  # a list that takes long to load is not loaded again at once
         self._ticks = 0
         self._exporting = False
         self._searches_from = 0  # searches that were pending when the current run started, for the progress bar
@@ -128,8 +130,10 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------ navigation
     def goto(self, name: str):
-        """name: a page, or "review:choose" for one of the lists on the Review page."""
-        name, _, part = name.partition(":")
+        """name: a page, or "review:choose:3" for one of the lists on the Review page, for playlist 3 only."""
+        name, part, only = (name.split(":") + ["", ""])[:3]
+        if name == "review":
+            self.review.playlist_id = int(only) if only else None
         if part:
             self.review.set_scope(part)
         self.stack.setCurrentWidget(self.pages[name])
@@ -156,7 +160,10 @@ class MainWindow(QMainWindow):
     def refresh_current(self):
         page = self.stack.currentWidget()
         if hasattr(page, "refresh"):
+            began = time.monotonic()
             page.refresh()
+            now = time.monotonic()
+            self._rest_until = now + 10 * (now - began) if now - began > 0.2 else 0.0
 
     def refresh_all(self):
         self.playlist.reload_playlists()
@@ -297,13 +304,15 @@ class MainWindow(QMainWindow):
         self._show_connections()
         self._show_counts()
         page = self.stack.currentWidget()
-        if changed or (self._dirty and self._ticks % 2 == 0):
+        if time.monotonic() < self._rest_until:
+            self._dirty |= bool(changed)
+        elif changed or (self._dirty and self._ticks % 2 == 0):
             self._dirty = False
             if page is self.review and changed and self._ticks % 3:
                 self._dirty = True  # catch up with the whole list in a moment
                 if page.track_id in changed:
                     page.load_candidates()
             elif page in (self.playlist, self.review, self.library, self.downloads):
-                page.refresh()
+                self.refresh_current()
         elif page in (self.downloads, self.settings_page) and self._ticks % 3 == 0:
-            page.refresh()
+            self.refresh_current()

@@ -32,6 +32,7 @@ class _Row:
 
     def __init__(self, dlg: SendDialog, pid: int, name: str, ready: int):
         self.dlg, self.pid, self.name, self.plan = dlg, pid, name, None
+        self.picked = False             # the user chose where it goes
         self.tick = QCheckBox()
         self.tick.setAccessibleName(f"Send {name}")
         self.label = ElidedLabel(name)
@@ -47,7 +48,9 @@ class _Row:
 
     def fill(self, snap: rd.Snapshot, remembered: str | None) -> None:
         chosen = self.target.currentData() if self.target.count() else None
-        want = snap.target(chosen) or snap.target(remembered) or snap.target_named(self.name)
+        want = snap.target(chosen)
+        if want is None and not (self.picked and chosen is None):
+            want = snap.target(remembered) or snap.target_named(self.name)
         self.target.blockSignals(True)
         self.target.clear()
         self.target.addItem("New playlist with this name", None)
@@ -72,6 +75,10 @@ class _Row:
                 text.append(f"{n} already there")
             if p.not_in_library:
                 text.append(f"{p.not_in_library} not in your library yet")
+            if p.target_id is None and (n := len(self.dlg.snap.named(self.name))):
+                text.append(f"<span style='color:{theme.WARN}'>rekordbox already has " + (
+                    "a playlist with this name, this makes a second one" if n == 1 else
+                    f"{n} playlists with this name, choose one on the left or this makes another") + "</span>")
             out = [i for i in p.items if i.state in ("removed", "gone")]
             if gone := sum(i.state == "gone" for i in out):
                 text.append(f"<span style='color:{theme.WARN}'>{gone} left out, file missing</span>")
@@ -91,6 +98,7 @@ class SendDialog(QDialog):
         self.sent = False               # something in rekordbox changed
         self._writing = False
         self._after_quit = None         # what goes on once rekordbox is closed
+        self._retry = self.start        # what Try again does
         self.setWindowTitle("Send to rekordbox")
         self.resize(820, 520)
         lay = QVBoxLayout(self)
@@ -153,7 +161,7 @@ class SendDialog(QDialog):
                 self.grid.addWidget(w, n, c)
             r.tick.setChecked(r.ready > 0 and (r.pid == self.first or len(self.rows) == 1))
             r.tick.toggled.connect(lambda _, r=r: self._changed(r))
-            r.target.currentIndexChanged.connect(lambda _, r=r: self._changed(r))
+            r.target.currentIndexChanged.connect(lambda _, r=r: self._changed(r, picked=True))
         self.grid.setRowStretch(len(self.rows) + 1, 1)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -174,7 +182,7 @@ class SendDialog(QDialog):
 
     def _build_wait(self):
         lay = self._page()
-        self.wait_text = _label("", "h2")
+        self.wait_text = _label("Quit rekordbox to go on", "h2")
         self.wait_text.setAlignment(Qt.AlignCenter)
         lay.addStretch(1)
         lay.addWidget(self.wait_text)
@@ -199,7 +207,7 @@ class SendDialog(QDialog):
         self.b_xml2 = button("Use the rekordbox xml file instead", self.by_xml, XML_TIP)
         self.b_undo = button("Undo this send", self.undo, "Put the rekordbox library back as it was before")
         self.b_fix = button("Put the library back", self.recover, kind="primary")
-        self.b_again = button("Try again", self.start)
+        self.b_again = button("Try again", lambda: self._retry())
         self.b_done = button("Done", self.accept, kind="primary")
         lay.addWidget(hbox(self.b_undo, self.b_xml2, None, self.b_again, self.b_fix, self.b_done))
 
@@ -209,6 +217,7 @@ class SendDialog(QDialog):
         self.pages.setCurrentIndex(0)
 
     def _message(self, head: str, text: str, *, undo=False, xml=False, fix=False, again=False) -> None:
+        self._retry = self.start
         self.head.setText(head)
         self.text.setText(text)
         for b, on in ((self.b_undo, undo), (self.b_xml2, xml), (self.b_fix, fix), (self.b_again, again)):
@@ -230,7 +239,15 @@ class SendDialog(QDialog):
         def back(res):
             self._writing = False
             if isinstance(res, rd.RekordboxOpen):
-                self._wait_then(lambda: self._work(text, fn, *args, done=done, writing=writing, **kw), str(res))
+                def again():
+                    self._work(text, fn, *args, done=done, writing=writing, **kw)
+                if str(res) == "Rekordbox is open.":
+                    self._wait_then(again)
+                else:
+                    self._message("The rekordbox library is in use", f"{res}\n\nQuit that app and try again. If it is a helper "
+                                  "of rekordbox itself, wait a moment, or restart the Mac if it stays. Nothing was changed.",
+                                  again=True)
+                    self._retry = again
             elif isinstance(res, rd.Changed):
                 self.start(str(res))
             elif isinstance(res, rd.Unfinished):
@@ -273,7 +290,8 @@ class SendDialog(QDialog):
         self._work("Reading your rekordbox library…" if rd.ready() else "Setting up the rekordbox connection, one time only…",
                    read, done=done)
 
-    def _changed(self, row: _Row) -> None:
+    def _changed(self, row: _Row, picked: bool = False) -> None:
+        row.picked |= picked
         row.update()
         self._count()
 
@@ -288,7 +306,8 @@ class SendDialog(QDialog):
                 r.update()
             plans = [r.plan for r in self.rows if r.plan]
         n = sum(p.adds(self.use_similar.isChecked()) for p in plans)
-        self.b_send.setText(f"Send {songs(n)}" if n else "Nothing to send")
+        there = plans and all(p.count("there") for p in plans)
+        self.b_send.setText(f"Send {songs(n)}" if n else "All in rekordbox already" if there else "Nothing to send")
         self.b_send.setEnabled(n > 0)
 
     # ------------------------------------------------------------ sending
@@ -342,8 +361,7 @@ class SendDialog(QDialog):
                 rd.keep(rd.unfinished())
             self.start()
 
-    def _wait_then(self, go_on, why: str) -> None:
-        self.wait_text.setText("Quit rekordbox to go on" if why == "Rekordbox is open." else why)
+    def _wait_then(self, go_on) -> None:
         self._after_quit = go_on
         self.pages.setCurrentIndex(2)
         self.timer.start()
@@ -372,6 +390,9 @@ class SendDialog(QDialog):
         if not self._writing:           # a send that runs is finished first
             self.timer.stop()
             self._after_quit = None
+            for r in self.rows:         # what is all there already needs no sending any more
+                if r.plan and rd.note_there(self.svc.db, r.plan):
+                    self.sent = True
             super().reject()
 
 

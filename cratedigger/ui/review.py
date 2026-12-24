@@ -15,7 +15,7 @@ from ..core.db import loads
 from ..core.service import AUTH_BASES
 from ..core.text import path_parts
 from . import theme
-from .common import (PLAY_COL, Col, DictTableModel, button, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av,
+from .common import (PLAY_COL, Col, DictTableModel, ElidedLabel, button, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av,
                      reveal_in_finder, run_bg, score_color, selected_rows, set_rows_keep)
 from .icons import icon
 from .player import FILE, PREVIEW, add_play_buttons, open_elsewhere, same, song
@@ -56,20 +56,20 @@ STATE_COLORS = {"selected": theme.READY, "rejected": theme.MUTED, "authorized": 
                 "downloading": theme.INFO, "downloaded": theme.OK, "failed": theme.BAD}
 
 CAND_COLS = [
-    Col("Score", "score", align="right", width=46, color=lambda r: score_color(r["score"])),
+    Col("Score", "score", align="right", width=62, color=lambda r: score_color(r["score"])),
     Col("Where", "source", fmt=lambda r: "Soulseek" if r["source"] == "soulseek" else "On this Mac", width=80),
-    Col("Version", "version", width=120),
-    Col("Quality", "quality_tier", fmt=_quality, sort=lambda r: r["quality_tier"] or 99, width=110),
-    Col("kbps", "bitrate", fmt=lambda r: _kbps(r) or "", sort=lambda r: _kbps(r) or 0, align="right", width=48,
+    Col("Version", "version", width=100),
+    Col("Quality", "quality_tier", fmt=_quality, sort=lambda r: r["quality_tier"] or 99, width=80),
+    Col("kbps", "bitrate", fmt=lambda r: _kbps(r) or "", sort=lambda r: _kbps(r) or 0, align="right", width=62,
         tip=lambda r: "reported by the sharer" if r["bitrate"] else "estimated from size ÷ duration"),
     Col("Rate", "sample_rate", fmt=lambda r: (f"{r['sample_rate'] / 1000:g}k" if r["sample_rate"] else "")
-        + (f"/{r['bit_depth']}" if r["bit_depth"] else ""), width=58),
+        + (f"/{r['bit_depth']}" if r["bit_depth"] else ""), width=70),
     Col("Length", "duration_s", fmt=_dur, sort=lambda r: r["duration_s"] or 0, width=86, align="right"),
     Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=66, align="right"),
     Col("User", "username", width=100),
     Col("Slot", "free_slot", fmt=lambda r: ("free" if r["free_slot"] else "busy") if r["source"] == "soulseek" else "",
-        color=lambda r: theme.OK if r["free_slot"] else theme.MUTED, width=46),
-    Col("Queue", "queue_len", align="right", width=46),
+        color=lambda r: theme.OK if r["free_slot"] else theme.MUTED, width=60),
+    Col("Queue", "queue_len", align="right", width=68),
     Col("State", "state", fmt=_state, color=lambda r: STATE_COLORS.get(r["state"]), width=110),
     Col("Flags", "flags", fmt=lambda r: "; ".join(loads(r["flags"], []) or []),
         color=lambda r: theme.WARN if loads(r["flags"], []) else None,
@@ -104,9 +104,9 @@ def check_color(r):
 LEFT_COLS = [
     PLAY_COL,
     Col("Title", "title", width=190, fill=True),
-    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=130),
-    Col("Check", "status", width=130, dot=check_color, fmt=check_text,
+    Col("Check", "status", width=140, dot=check_color, fmt=check_text,
         tip=lambda r: "\n".join(loads((r.get("file") or {}).get("lf_flags"), []) or []) or None),
+    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=130),
     Col("Match", "best_score", align="right", width=60, fmt=lambda r: _score(r), color=lambda r: score_color(_score(r)),
         sort=lambda r: _score(r) if _score(r) is not None else -1, hidden=True),
     Col("Playlist", "playlists", width=120, hidden=True),
@@ -201,6 +201,7 @@ class ReviewPage(QWidget):
         super().__init__(parent)
         self.svc, self.player = svc, player
         self._heard: dict | None = None     # the song the list last moved to because it plays
+        self.playlist_id: int | None = None     # only the songs of this playlist
         self.track_id: int | None = None
         self._shown_track: int | None = None
         self._row = 0                       # where the user was in the list: the next track moves up into this row
@@ -230,7 +231,10 @@ class ReviewPage(QWidget):
                                "already have (see Settings) for songs that match your playlists. Nothing there is changed; "
                                "matches appear under “To approve”.")
         lay.addWidget(hbox(title, None, self.scan_btn))
-        lay.addWidget(hbox(*self.tabs.values(), None, spacing=4))
+        self.only = ElidedLabel()
+        self.only.setObjectName("muted")
+        self.b_everywhere = button("Show all playlists", self.show_everything, kind="ghost")
+        lay.addWidget(hbox(*self.tabs.values(), None, self.only, self.b_everywhere, spacing=4))
 
         # result bar: what just happened, progress, stop, undo
         self.result = QLabel()
@@ -249,7 +253,9 @@ class ReviewPage(QWidget):
         self.b_all.setToolTip("Add every file that is virus-free, has no quality warnings and clearly matches its track "
                               "(85 or more). The rest stay here for you to decide")
         self.b_all.clicked.connect(lambda: self.approve_all())
-        lay.addWidget(hbox(self.b_every, self.b_all, self.progress, self.b_stop, self.result, self.b_undo, None))
+        self.blocked = QLabel()
+        self.blocked.setObjectName("muted")
+        lay.addWidget(hbox(self.b_every, self.b_all, self.blocked, self.progress, self.b_stop, self.result, self.b_undo, None))
 
         split = self.split = QSplitter(Qt.Horizontal)
         left = QWidget()
@@ -349,6 +355,10 @@ class ReviewPage(QWidget):
         self.track_id = None
         self.refresh()
 
+    def show_everything(self):
+        self.playlist_id = None
+        self.refresh()
+
     @staticmethod
     def _scope_of(r) -> str:
         if r["file"]:
@@ -369,7 +379,14 @@ class ReviewPage(QWidget):
                 log.exception("could not re-score the waiting files")
         files = {f["track_id"]: f for f in self.svc.pending_files()}
         busy = {cid for cids, _ in self._jobs for cid in cids}
-        rows = track_rows(self.svc.db, self.svc.settings.min_match_score)
+        name = self.svc.db.scalar("SELECT name FROM playlists WHERE id=?", (self.playlist_id,)) if self.playlist_id else None
+        if name is None:
+            self.playlist_id = None
+        self.only.setVisible(name is not None)
+        self.b_everywhere.setVisible(name is not None)
+        self.only.setFixedWidth(min(170, self.only.fontMetrics().horizontalAdvance(f"Only “{name}”") + 6))
+        self.only.setText(f"Only “{name}”")
+        rows = track_rows(self.svc.db, self.svc.settings.min_match_score, self.playlist_id)
         count = dict.fromkeys(self.tabs, 0)
         shown = []
         for r in rows:
@@ -393,11 +410,18 @@ class ReviewPage(QWidget):
         for b in (self.b_every, self.b_all):
             b.setVisible(self._scope == "files" and bool(shown))
             b.setEnabled(not self._running)
-        self.b_every.setText(f"Approve all {len(shown)}" if len(shown) > 1 else "Approve all")
+        good = len(self._approvable())
+        self.b_every.setText(f"Approve all {good}" if good > 1 else "Approve all")
+        self.b_every.setEnabled(good > 0 and not self._running)
+        bad = len(shown) - good if self._scope == "files" else 0
+        self.blocked.setVisible(bad > 0)
+        self.blocked.setText(f"{bad} can't be added")
+        self.blocked.setToolTip("Stopped by the virus scan, or the file is gone")
         self.load_candidates()
 
     def show_track(self, track_id: int):
         self.track_id = None
+        self.playlist_id = None
         self.tview.clearSelection()
         self.refresh()
         r = next((r for r in track_rows(self.svc.db, self.svc.settings.min_match_score) if r["id"] == track_id), None)
@@ -626,6 +650,11 @@ class ReviewPage(QWidget):
             if listening:
                 self.play()
 
+    def _approvable(self) -> list[int]:
+        """The files in the list that nothing stops: a failed virus scan is final."""
+        return [f["cid"] for r in self.tmodel.rows if (f := r["file"]) and f["exists"]
+                and f["av_status"] not in ("infected", "suspicious")]
+
     @needs_fresh_av
     def approve_all(self):
         self._queue([r["file"]["cid"] for r in self.tmodel.rows if r["file"]], strict=True)
@@ -633,7 +662,7 @@ class ReviewPage(QWidget):
     @needs_fresh_av
     def approve_every(self):
         """Everything in the list, warnings included: the same as selecting all of it and pressing Approve."""
-        cids = [r["file"]["cid"] for r in self.tmodel.rows if r["file"]]
+        cids = self._approvable()
         if cids:
             self._stop_playing()
             self._queue(cids, strict=False)

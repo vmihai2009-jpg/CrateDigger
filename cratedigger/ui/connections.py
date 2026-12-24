@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt
+from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import QGroupBox, QLabel, QMessageBox, QPushButton, QVBoxLayout, QWidget
 
 from ..core.security import SIG_DB_STALE_DAYS, engine_info
@@ -56,6 +57,12 @@ class ConnectionsBox(QWidget):
                         "never added.")
         lay.addWidget(self.av_state)
         lay.addWidget(av_help)
+        self.av_copy = QPushButton("Copy command")
+        self.av_copy.clicked.connect(lambda: QGuiApplication.clipboard().setText(engine_info().fix))
+        how = QLabel("Then open the Terminal app, paste it with ⌘V and press Return. It takes a few minutes.")
+        how.setObjectName("muted")
+        self.av_fix = hbox(self.av_copy, how, None)
+        lay.addWidget(self.av_fix)
         outer.addWidget(g)
 
     def install_plugin(self):
@@ -74,6 +81,7 @@ class ConnectionsBox(QWidget):
         self.state.setText(f"<span style='color:{color}'>●</span> {msg}")
         color, msg = av_summary()
         self.av_state.setText(f"<span style='color:{color}'>●</span> {msg}")
+        self.av_fix.setVisible(color != theme.OK and bool(engine_info().fix))
         st = self.svc.bridge.status()
         outdated = st.installed and self.svc.bridge.plugin_outdated()
         self.install_btn.setText("Update plugin" if outdated else "Reinstall plugin" if st.installed else "Install plugin")

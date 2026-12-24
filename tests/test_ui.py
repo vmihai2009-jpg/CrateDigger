@@ -201,11 +201,11 @@ def test_review_approve_every(win, files, monkeypatch):
     page, svc = win.review, win.svc
     batches = []
     monkeypatch.setattr(service, "scan_ahead", batches.append)
-    assert page.b_every.text() == "Approve all 4"
+    assert page.b_every.text() == "Approve all 3" and page.blocked.text() == "1 can't be added"
     page.b_every.click()
     files()
-    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 3 and "infected" in page.result.text()
-    assert len(batches) == 1 and len(batches[0]) == 4
+    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 3
+    assert len(batches) == 1 and len(batches[0]) == 3
     page.undo()
     assert svc.db.scalar("SELECT COUNT(*) FROM library") == 0 and page.tproxy.rowCount() == 4
 
@@ -646,3 +646,95 @@ def test_send_shows_the_numbers_again_when_they_changed(send, app):
     d.b_send.click()
     until(app, lambda: d.pages.currentIndex() == 3)
     assert not d.b_xml2.isHidden() and d.b_undo.isHidden()
+
+
+def test_send_keeps_a_chosen_new_playlist(send, app):
+    d, rd = send["dialog"], send["rd"]
+    d.rows[0].target.setCurrentIndex(0)
+    send["open"], send["answer"] = True, rd.RekordboxOpen("Rekordbox is open.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 2)
+    d._stop_waiting()
+    until(app, lambda: d.pages.currentIndex() == 1)
+    assert d.rows[0].target.currentIndex() == 0
+
+
+def test_send_names_the_app_that_is_in_the_way(send, app):
+    d, rd = send["dialog"], send["rd"]
+    send["answer"] = rd.RekordboxOpen("Another app is still using the rekordbox library: Backup.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 3)
+    assert "Backup" in d.text.text() and not d.b_again.isHidden() and not d.timer.isActive()
+    n = len(send["sent"])
+    d.b_again.click()
+    until(app, lambda: len(send["sent"]) > n)       # the same send once more
+
+
+def test_what_is_in_rekordbox_already_counts_as_sent(send, app, win):
+    win.svc.db.exec("DELETE FROM library WHERE track_id IN (2,3)")
+    win.svc.db.exec("UPDATE tracks SET status='in_library' WHERE id=1")
+    d = send["dialog"]
+    d.start()
+    until(app, lambda: d.pages.currentIndex() == 1)
+    assert not d.b_send.isEnabled() and d.b_send.text() == "All in rekordbox already"
+    d.reject()
+    win.playlist.show_playlist(1)
+    assert win.playlist.steps["send"].state.text() == "All 1 sent"
+
+
+def test_review_from_a_playlist_stays_in_it(win, files):
+    pid = win.svc.db.exec("INSERT INTO playlists(name) VALUES ('Other')")
+    win.svc.db.exec("UPDATE playlist_tracks SET playlist_id=? WHERE track_id=2", (pid,))
+    win.goto("playlist")
+    win.playlist.show_playlist(pid)
+    win.playlist.steps["review"].click()
+    assert [r["id"] for r in win.review.tmodel.rows] == [2] and "Other" in win.review.only.full_text()
+    win.review.b_everywhere.click()
+    assert len(win.review.tmodel.rows) == 4
+    win.playlist.steps["review"].click()
+    win.goto("review")                              # from the side: everything
+    assert len(win.review.tmodel.rows) == 4
+
+
+def test_one_set_up_for_several_plays(win, app, monkeypatch):
+    import time
+    from cratedigger.ui.player import song
+    p, runs = win.player, []
+    p._ready = False
+    monkeypatch.setattr(p.engine, "prepare", lambda progress=None: (time.sleep(.1), runs.append(1)))
+    found = []
+    monkeypatch.setattr(p, "_find", lambda *a: found.append(p.song["title"]))
+    for t in "abc":
+        p.play(song(None, "A", t))
+    until(app, lambda: found)
+    assert len(runs) == 1 and found == ["c"]
+
+
+def test_track_rows_agree_with_the_copies(win):
+    from cratedigger.ui.playlist import track_rows
+    db = win.svc.db
+    db.exec("DELETE FROM candidates")
+    for tid, state, score, flags in ((1, "new", 90, "[]"), (1, "rejected", 99, "[]"), (2, "new", 90, '["private file"]'),
+                                     (3, "selected", 60, "[]"), (4, "abandoned", 90, "[]")):
+        db.exec("INSERT INTO candidates(track_id,source,username,path,ext,score,quality_tier,flags,state,dl_status) VALUES "
+                "(?,'soulseek','u',?,'mp3',?,2,?,?,'Gone')", (tid, state, score, flags, state))
+    for pid in (None, 1):
+        r = {r["id"]: r for r in track_rows(db, 70, pid)}
+        assert [r[i]["ready"] for i in range(1, 6)] == [1, 0, 1, 0, 0]
+        assert [r[i]["best_score"] for i in range(1, 6)] == [90, 90, 60, 90, None]
+        assert [r[i]["n_results"] for i in range(1, 6)] == [2, 1, 1, 1, 0]
+        assert r[4]["dl_error"] == "Gone" and r[1]["dl_error"] is None
+
+
+def test_lists_need_no_sideways_scrolling(win, files, app):
+    win.show()
+    for size in ((1060, 640), (1360, 860)):
+        win.resize(*size)
+        for page, view in ((win.playlist, win.playlist.view), (win.review, win.review.tview)):
+            if page is win.review and size[0] == 1060:
+                continue                            # there the artist, also on the card, is off the edge
+            win.goto("playlist" if page is win.playlist else "review")
+            for _ in range(20):
+                app.processEvents()
+                QtCore.QThread.msleep(5)
+            assert view.horizontalScrollBar().maximum() == 0

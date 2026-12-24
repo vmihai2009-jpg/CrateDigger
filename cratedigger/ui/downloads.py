@@ -95,6 +95,11 @@ class ProgressDelegate(QStyledItemDelegate):
             p.fillRect(box, QColor(theme.INFO))
 
 
+# what the list says when it is empty, for each choice under Show
+NOTHING = ["Nothing is downloading.", "Nothing is downloading.", "No download has stopped.", "Nothing has finished yet.",
+           "No downloads."]
+
+
 class DownloadsPage(QWidget):
     changed = Signal()
     open_track = Signal(int)
@@ -158,6 +163,7 @@ class DownloadsPage(QWidget):
         self.empty = QLabel()
         self.empty.setObjectName("muted")
         self.empty.setAlignment(Qt.AlignCenter)
+        self.empty.linkActivated.connect(lambda i: self.show_box.setCurrentIndex(int(i)))
         lay.addWidget(self.empty, 1)
         self._update_buttons()
 
@@ -186,10 +192,12 @@ class DownloadsPage(QWidget):
         n = {g: sum(r["group"] == g for r in self.model.rows) for g in ORDER}
         self.count.setText(f"{n['active']} running · {n['stopped']} stopped · {n['finished']} finished")
         shown = self.proxy.rowCount() > 0
+        rest = [f"<br><br><a style='color:{theme.INFO}' href='{i}'>Show {n[g]} {g_text}</a>" for i, g, g_text in
+                ((1, "active", "running"), (2, "stopped", "stopped"), (3, "finished", "finished")) if n[g] and not shown]
         self.view.setVisible(shown)
         self.empty.setVisible(not shown)
         self.empty.setText("No downloads yet.\n\nOpen a playlist on the left, find its songs and press Download." if not self.model.rows else
-                           "Nothing here with this filter.")
+                           f"{NOTHING[self.show_box.currentIndex()]}{''.join(rest)}")
         self._update_buttons()
 
     def _rows(self, *groups):

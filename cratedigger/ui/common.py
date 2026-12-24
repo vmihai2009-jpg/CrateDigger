@@ -143,7 +143,8 @@ class _Fill(QObject):
     def fit(self) -> None:
         h = self.view.horizontalHeader()
         others = sum(h.sectionSize(i) for i in range(h.count()) if i != self.col)
-        h.resizeSection(self.col, max(130, self.view.viewport().width() - others))
+        h.resizeSection(self.col, max(110, self.view.viewport().width() - others))
+        self.view.updateGeometries()    # or the scroll bar stays as it was
 
     def eventFilter(self, _, e):
         if e.type() in (QEvent.Resize, QEvent.Show):
@@ -167,15 +168,14 @@ def make_table(model: DictTableModel, multi=True) -> tuple[QTableView, SortProxy
     view.setTextElideMode(Qt.ElideRight)
     h = view.horizontalHeader()
     h.setSectionResizeMode(QHeaderView.Interactive)
-    h.setStretchLastSection(True)
+    fill = next((i for i, c in enumerate(model.cols) if c.fill), None)
+    h.setStretchLastSection(fill is None)   # before hiding any: a stretched one that is hidden keeps taking up room
     h.setHighlightSections(False)
     for i, c in enumerate(model.cols):
         if c.width:
             view.setColumnWidth(i, c.width)
         view.setColumnHidden(i, c.hidden)
-    fill = next((i for i, c in enumerate(model.cols) if c.fill), None)
     if fill is not None:
-        h.setStretchLastSection(False)
         view.installEventFilter(_Fill(view, fill))
     if model.cols[0] is PLAY_COL:
         h.setSectionResizeMode(0, QHeaderView.Fixed)

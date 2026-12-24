@@ -30,7 +30,7 @@ class _Names(QStyledItemDelegate):
         p.setFont(opt.font)
         fm = p.fontMetrics()
         w = fm.horizontalAdvance(count)
-        p.setPen(QColor(theme.FAINT if not on else theme.MUTED))
+        p.setPen(QColor(theme.MUTED))
         p.drawText(box, Qt.AlignRight | Qt.AlignVCenter, count)
         box = QRect(box.left(), box.top(), box.width() - w - 8, box.height())
         p.setPen(QColor(theme.TEXT if on or option.state & QStyle.State_MouseOver else theme.MUTED))
@@ -130,7 +130,7 @@ class Sidebar(QWidget):
                     self.lists.setCurrentItem(i)
         for n, (_, name, total, done) in enumerate(rows):
             i = self.lists.item(n)
-            count = f"{done or 0}/{total}" if total else ""
+            count = "" if not total else f"all {total}" if done == total else f"{done or 0} of {total}"
             if i.text() != name or i.data(COUNT) != count:
                 i.setText(name)
                 i.setData(COUNT, count)

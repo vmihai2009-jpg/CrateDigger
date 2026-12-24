@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import tempfile
+import threading
 from pathlib import Path
 from typing import Callable
 
@@ -48,6 +49,7 @@ class Player(QObject):
         self.engine = playback.Engine()
         self.engine.volume = svc.settings.volume
         self._ready = False
+        self._preparing = threading.Lock()
         self._ask = 0                   # the latest request; answers to older ones are dropped
         self.song: dict | None = None
         self.source = ""                # FILE | PREVIEW
@@ -121,15 +123,18 @@ class Player(QObject):
         self._find(ask, source, start)
 
     def _prepare(self) -> None:
-        try:
-            self.engine.prepare()
-        except Exception as e:
-            log.warning("sounddevice cannot be used (%s); playing with afplay", e)
-            other = playback.AfplayEngine()
-            other.volume = self.engine.volume
-            other.prepare()
-            self.engine = other
-        self._ready = True
+        with self._preparing:           # several songs can be pressed while it runs
+            if self._ready:
+                return
+            try:
+                self.engine.prepare()
+            except Exception as e:
+                log.warning("sounddevice cannot be used (%s); playing with afplay", e)
+                other = playback.AfplayEngine()
+                other.volume = self.engine.volume
+                other.prepare()
+                self.engine = other
+            self._ready = True
 
     def _find(self, ask: int, source: str, start: float) -> None:
         s = self.song

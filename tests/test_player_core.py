@@ -176,7 +176,13 @@ def test_find(monkeypatch):
     assert previews.find(T("X", isrc="GB1")).url.endswith("2.m4a")
     answers["itunes"] = {"results": []}
     assert previews.find(T("X")) is None
-    answers["itunes"] = answers["deezer"] = OSError("offline")
+    answers["search?"] = {}
+    assert "artist%3A" not in " ".join(asked)       # that form finds nothing at Deezer
+    answers["itunes"] = OSError("refused")
+    with pytest.raises(previews.PreviewError, match="did not answer"):      # not the same as "there is none"
+        previews.find(T("X"))
+    answers["deezer"] = OSError("offline")
+    answers.pop("search?")
     with pytest.raises(previews.PreviewError):
         previews.find(T("X"))
 

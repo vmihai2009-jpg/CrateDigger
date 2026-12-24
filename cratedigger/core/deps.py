@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from typing import Callable
 
 from . import config
@@ -51,6 +52,9 @@ def _pip(args: list[str], timeout: int = 900) -> subprocess.CompletedProcess:
                           env=env)
 
 
+_ONE = threading.Lock()     # one set-up at a time: they share a folder
+
+
 def install(requirements: list[str], upgrade: bool = False, what: str = "set analysis") -> None:
     PYLIB.mkdir(parents=True, exist_ok=True)
     args = ["install", "-q", "--target", str(PYLIB)] + (["--upgrade"] if upgrade else []) + requirements
@@ -71,6 +75,11 @@ def install(requirements: list[str], upgrade: bool = False, what: str = "set ana
 def ensure(packages: dict[str, str] = SET_ANALYSIS, progress: Callable[[str], None] | None = None,
            what: str = "set analysis") -> None:
     """Install any of `packages` that cannot be imported. Raises RuntimeError if that fails."""
+    with _ONE:
+        _ensure(packages, progress, what)
+
+
+def _ensure(packages, progress, what) -> None:
     add_to_path()
     missing = _missing(packages)
     if not missing:

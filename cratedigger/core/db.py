@@ -182,6 +182,11 @@ CREATE TABLE IF NOT EXISTS rekordbox_sent (
     sent_at TEXT DEFAULT (datetime('now')),
     PRIMARY KEY (playlist_id, library_id)
 );
+
+-- Without these, the lists take seconds to load with thousands of songs.
+CREATE INDEX IF NOT EXISTS idx_library_track ON library(track_id);
+CREATE INDEX IF NOT EXISTS idx_playlist_tracks_track ON playlist_tracks(track_id);
+CREATE INDEX IF NOT EXISTS idx_local_files_candidate ON local_files(candidate_id);
 """
 
 

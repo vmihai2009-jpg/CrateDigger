@@ -87,7 +87,8 @@ def _deezer(track) -> Preview | None:
     if track["isrc"] and (d := answer("track/isrc:" + quote(track["isrc"], safe=""))) and (p := hit(d)) and \
             _same_version(track, p.title, d.get("duration")):
         return p
-    q = f'artist:"{split_artists(track["artists"])[0]}" track:"{base_title(track["title"])}"'
+    # plain words: the documented artist:"…" track:"…" form finds nothing (tried December 2026)
+    q = f'{split_artists(track["artists"])[0]} {base_title(track["title"])}'
     for d in answer("search?" + urlencode({"q": q, "limit": 25})).get("data") or []:
         p = hit(d)
         if p and same_recording(track, p.artist, p.title, d.get("duration")):
@@ -106,7 +107,7 @@ def _apple(track) -> Preview | None:
 
 
 def find(track) -> Preview | None:
-    """None: neither service has this recording. PreviewError: neither could be asked."""
+    """None: neither service has this recording. PreviewError: nothing found, and not both could be asked."""
     failed = []
     if not split_artists(track["artists"] or ""):
         return None
@@ -119,6 +120,8 @@ def find(track) -> Preview | None:
             failed.append(e)
     if len(failed) == 2:
         raise PreviewError("Could not reach Deezer or Apple for a preview. Check the internet connection.")
+    if failed:                          # Apple refuses for a while after about 20 questions a minute
+        raise PreviewError("No preview found yet: one of the two services did not answer. Try again in a minute.")
     return None
 
 

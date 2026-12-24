@@ -18,30 +18,34 @@ from .common import (PLAY_COL, Col, DictTableModel, ElidedLabel, button, column_
 from .player import add_play_buttons, open_elsewhere, song
 
 TRACK_SQL = """
-SELECT t.*,
-  (SELECT MAX(score) FROM candidates c WHERE c.track_id=t.id AND c.state!='rejected') AS best_score,
-  (SELECT MIN(quality_tier) FROM candidates c WHERE c.track_id=t.id AND c.state!='rejected' AND c.score>=?) AS best_tier,
-  (SELECT COUNT(*) FROM candidates c WHERE c.track_id=t.id) AS n_results,
+SELECT t.*, c.best_score, c.best_tier, COALESCE(c.n_results, 0) AS n_results, c.dl_pct, COALESCE(c.ready, 0) AS ready,
   (SELECT COUNT(*) FROM searches s WHERE s.track_id=t.id) AS n_searches,
-  (SELECT MAX(dl_percent) FROM candidates c WHERE c.track_id=t.id AND c.state='downloading') AS dl_pct,
-  (SELECT dl_status FROM candidates c WHERE c.track_id=t.id AND c.state='abandoned' AND COALESCE(c.dl_hidden, 0)=0
-     ORDER BY c.dl_failed_at DESC, c.id DESC LIMIT 1) AS dl_error,
-  EXISTS (SELECT 1 FROM candidates c WHERE c.track_id=t.id AND c.source='soulseek' AND c.flags NOT LIKE '%"SECURITY%'
-     AND (c.state='selected' OR (c.state='new' AND c.score>=85 AND c.flags NOT LIKE '%"private%'
-          AND c.flags NOT LIKE '%implies only%'))) AS ready,  -- same rule as Service.best_download_candidate
+  CASE WHEN c.abandoned THEN (SELECT dl_status FROM candidates x WHERE x.track_id=t.id AND x.state='abandoned'
+     AND COALESCE(x.dl_hidden, 0)=0 ORDER BY x.dl_failed_at DESC, x.id DESC LIMIT 1) END AS dl_error,
   COALESCE((SELECT MAX(downloaded_at) FROM library l WHERE l.track_id=t.id),
-     (SELECT date(MAX(dl_finished_at), 'unixepoch', 'localtime') FROM candidates c WHERE c.track_id=t.id
-        AND c.state='downloaded')) AS downloaded_at,
+     date(c.finished, 'unixepoch', 'localtime')) AS downloaded_at,
   (SELECT group_concat(p.name, ', ') FROM playlist_tracks pt JOIN playlists p ON p.id=pt.playlist_id
      WHERE pt.track_id=t.id) AS playlists
-FROM tracks t
+FROM tracks t LEFT JOIN (  -- one pass over the copies: with thousands of songs, asking per song takes seconds
+  SELECT track_id, COUNT(*) AS n_results,
+    MAX(CASE WHEN state!='rejected' THEN score END) AS best_score,
+    MIN(CASE WHEN state!='rejected' AND score>=? THEN quality_tier END) AS best_tier,
+    MAX(CASE WHEN state='downloading' THEN dl_percent END) AS dl_pct,
+    MAX(CASE WHEN state='downloaded' THEN dl_finished_at END) AS finished,
+    MAX(state='abandoned') AS abandoned,
+    MAX(source='soulseek' AND (state='selected' OR (state='new' AND score>=85)) AND flags NOT LIKE '%"SECURITY%'
+        AND (state='selected' OR (flags NOT LIKE '%"private%' AND flags NOT LIKE '%implies only%')))
+      AS ready               -- same rule as Service.best_download_candidate
+  FROM candidates {which} GROUP BY track_id) c ON c.track_id=t.id
 """
 
 
 def track_rows(db, min_score, playlist_id=None):
-    sql = TRACK_SQL
+    sql = TRACK_SQL.replace("{which}", "WHERE track_id IN (SELECT track_id FROM playlist_tracks WHERE playlist_id=?)"
+                            if playlist_id else "")
     params = [min_score]
     if playlist_id:
+        params.append(playlist_id)
         sql += " JOIN playlist_tracks px ON px.track_id=t.id AND px.playlist_id=? ORDER BY px.position"
         params.append(playlist_id)
     else:
@@ -87,19 +91,19 @@ def needs_you(r) -> bool:
 
 TRACK_COLS = [
     PLAY_COL,
-    Col("#", "n", width=44, align="right"),
+    Col("#", "n", width=36, align="right"),
     Col("Title", "title", width=260, fill=True),
-    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=200),
-    Col("Status", "status", width=190, dot=lambda r: STATUS_COLORS[status_key(r)], fmt=status_text,
+    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=130),
+    Col("Status", "status", width=150, dot=lambda r: STATUS_COLORS[status_key(r)], fmt=status_text,
         sort=lambda r: list(STATUS_LABELS).index(status_key(r)),
         tip=lambda r: reason(r["dl_error"]).capitalize() if status_key(r) == "dl_failed" else None),
     Col("BPM", "tempo", fmt=lambda r: f"{r['tempo']:.0f}" if r["tempo"] else "", sort=lambda r: r["tempo"] or 0,
-        width=56, align="right"),
+        width=50, align="right"),
     Col("Key", "musical_key", fmt=lambda r: f"{camelot(r['musical_key'], r['mode'])} {key_name(r['musical_key'], r['mode'])}".strip(),
-        width=80),
+        width=84),
     Col("Length", "duration_ms", fmt=lambda r: fmt_dur((r["duration_ms"] or 0) / 1000), sort=lambda r: r["duration_ms"] or 0,
-        width=64, align="right"),
-    Col("Downloaded", "downloaded_at", width=100),
+        width=60, align="right"),
+    Col("Downloaded", "downloaded_at", width=104),
     Col("Album", "album", width=150, hidden=True),
     Col("Genre", "genre_folder", width=110, hidden=True),
     Col("Match", "best_score", align="right", width=60, color=lambda r: score_color(r["best_score"]),
@@ -176,6 +180,7 @@ class PlaylistPage(QWidget):
         self.main.setObjectName("primary")
         self.main.clicked.connect(lambda: self._main_fn())
         self._main_fn = lambda: None
+        self.b_retry = button("", self.retry, "Look for the songs that were not found again, with other search words")
         more = QPushButton("More")
         self.more = QMenu(more)
         self.more.aboutToShow.connect(self._fill_more)
@@ -188,12 +193,12 @@ class PlaylistPage(QWidget):
         nl.setSpacing(2)
         nl.addWidget(self.title)
         nl.addWidget(self.summary)
-        head = hbox(names, more, self.main)
+        head = hbox(names, more, self.b_retry, self.main)
         head.layout().setStretch(0, 1)
         lay.addWidget(head)
 
         self.steps = {"find": Step("1. Find", self._step_find), "download": Step("2. Download", self._step_download),
-                      "review": Step("3. Review", lambda: self.navigate.emit("review:files")),
+                      "review": Step("3. Review", lambda: self._review("files")),
                       "send": Step("4. Send to rekordbox", self.send_to_rekordbox),
                       "you": Step("Needs you", lambda: self.show_needs_you(not self._need))}
         self.strip = hbox(*self.steps.values(), spacing=10)
@@ -359,7 +364,7 @@ class PlaylistPage(QWidget):
                              + (f", {secs // 3600} h {secs % 3600 // 60} min" if secs >= 3600 else
                                 f", {secs // 60} min" if secs else "") if total else "")
         done = theme.OK
-        next_ = ("find" if n["new"] or n["searching"] else "download" if ready else "review" if n["to_review"] else
+        next_ = ("" if self._need else "find" if n["new"] or n["searching"] else "download" if ready else "review" if n["to_review"] else
                  "" if n["choose"] else "download" if n["downloading"] else "send" if lib else "find")
         sent = self.svc.db.scalar(
             "SELECT COUNT(DISTINCT l.track_id) FROM rekordbox_sent s JOIN library l ON l.id=s.library_id "
@@ -410,6 +415,10 @@ class PlaylistPage(QWidget):
         else:
             self.navigate.emit("downloads")
 
+    def _review(self, part: str) -> None:
+        """Review, limited to the playlist on screen."""
+        self.navigate.emit(f"review:{part}:{self.playlist_id or ''}")
+
     def _update_main(self):
         """One button for whatever comes next, for the songs on screen."""
         self._update_steps()
@@ -424,6 +433,8 @@ class PlaylistPage(QWidget):
             self.main.setToolTip(tip)
             self.main.setEnabled(enabled)
             self._main_fn = fn
+        self.b_retry.setVisible(self._need and bool(lost and n["choose"]))
+        self.b_retry.setText(f"Search again for {lost}")
         self.main.setVisible(bool(rows))
         if n["new"]:
             set_("Find these songs" if whole and n["new"] == len(rows) else f"Find {n['new']} new songs"
@@ -434,10 +445,10 @@ class PlaylistPage(QWidget):
         elif ready:
             set_(f"Download {ready}…", self.download_ready, "Fetch the best copy of every song that was found")
         elif n["to_review"]:
-            set_(f"Review {n['to_review']}", lambda: self.navigate.emit("review:files"),
+            set_(f"Review {n['to_review']}", lambda: self._review("files"),
                  "Listen to the files that arrived and approve them")
         elif n["choose"]:
-            set_(f"Choose copies for {n['choose']}", lambda: self.navigate.emit("review:choose"),
+            set_(f"Choose copies for {n['choose']}", lambda: self._review("choose"),
                  "No copy matched clearly enough to pick it for you")
         elif n["downloading"]:
             set_("See downloads", lambda: self.navigate.emit("downloads"))
