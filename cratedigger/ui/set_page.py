@@ -10,7 +10,9 @@ from PySide6.QtWidgets import (QCheckBox, QComboBox, QFileDialog, QLabel, QLineE
 
 from ..core import set_analysis as sa
 from . import theme
-from .common import Col, DictTableModel, hbox, make_table, run_bg, selected_rows
+from .common import PLAY_COL, Col, DictTableModel, hbox, make_table, run_bg, selected_rows
+from .player import add_play_buttons, song
+
 
 def fmt_time(s: float | None) -> str:
     if s is None:
@@ -22,17 +24,18 @@ def fmt_time(s: float | None) -> str:
 SOURCE_LABELS = {"both": "Tracklist + listening", "listening": "Listening", "tracklist": "Tracklist"}
 
 SET_COLS = [
-    Col("Time", "start_s", width=64, align="right",
+    PLAY_COL,
+    Col("Time", "start_s", width=84, align="right",
         fmt=lambda r: fmt_time(r["start_s"]),
         sort=lambda r: r["start_s"] if r["start_s"] is not None else 1e9),
+    Col("Title", "title", width=260, fill=True),
     Col("Artist", "artist", width=200),
-    Col("Title", "title", width=260),
     Col("Label", "label", width=140),
     Col("Genre", "genre", width=100),
     Col("Found by", "source", width=140, fmt=lambda r: SOURCE_LABELS.get(r["source"], r["source"]),
         color=lambda r: theme.OK if r["source"] == "both" else None,
         tip=lambda r: "Heard in the audio and also listed in the tracklist" if r["source"] == "both" else None),
-    Col("Heard", "hits", width=50, align="right", fmt=lambda r: r["hits"] or "",
+    Col("Heard", "hits", width=70, align="right", fmt=lambda r: r["hits"] or "",
         tip=lambda r: "How many listening samples matched this track (more = more certain)"),
 ]
 
@@ -43,7 +46,7 @@ class SetPage(QWidget):
     back = Signal()
     partial = Signal(object)  # tracks found so far, sent from the analysis thread
 
-    def __init__(self, svc, parent=None):
+    def __init__(self, svc, player, parent=None):
         super().__init__(parent)
         self.svc = svc
         self._stop: threading.Event | None = None
@@ -51,18 +54,18 @@ class SetPage(QWidget):
         self._removed: set[tuple] = set()  # rows the user removed, kept out of later live updates
         self.partial.connect(self._show_partial)
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 12)
-        lay.setSpacing(8)
-        title = QLabel("Add a playlist from a DJ set")
+        lay.setContentsMargins(26, 22, 26, 12)
+        lay.setSpacing(12)
+        title = QLabel("Playlist from a DJ set")
         title.setObjectName("h1")
         intro = QLabel("Paste a link to a DJ set or mix (YouTube, SoundCloud, Mixcloud…) or pick an audio file. "
                        "CrateDigger reads any tracklist in the description and comments, and listens to the set "
                        "to recognise the tracks. Then add the ones you want to a playlist and download them as usual.")
         intro.setWordWrap(True)
         intro.setObjectName("muted")
-        back = QPushButton("← Playlists")
+        back = QPushButton("Back")
         back.clicked.connect(self.back.emit)
-        lay.addWidget(hbox(back, title, None))
+        lay.addWidget(hbox(title, None, back))
         lay.addWidget(intro)
 
         self.url = QLineEdit()
@@ -93,7 +96,7 @@ class SetPage(QWidget):
         lay.addWidget(hbox(self.listen, QLabel("  sample"), self.step, QLabel("   "), self.read_text, None))
 
         self.bar = QProgressBar()
-        self.bar.setFixedHeight(8)
+        self.bar.setFixedHeight(6)
         self.bar.setTextVisible(False)
         self.bar.hide()
         self.status = QLabel()
@@ -104,7 +107,8 @@ class SetPage(QWidget):
 
         self.model = DictTableModel(SET_COLS)
         self.view, self.proxy = make_table(self.model)
-        self.view.sortByColumn(0, Qt.AscendingOrder)
+        self.view.sortByColumn(1, Qt.AscendingOrder)
+        add_play_buttons(self.view, self.proxy, player, lambda r: song(None, r["artist"], r["title"], isrc=r["isrc"]))
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.menu)
         lay.addWidget(self.view, 1)
@@ -119,7 +123,9 @@ class SetPage(QWidget):
         add_all.clicked.connect(lambda: self.add(selected_only=False))
         self.count = QLabel()
         self.count.setObjectName("muted")
-        lay.addWidget(hbox(self.count, None, QLabel("Playlist"), self.name, add_sel, add_all))
+        self.add_bar = hbox(self.count, None, QLabel("Playlist"), self.name, add_sel, add_all)
+        self.add_bar.hide()
+        lay.addWidget(self.add_bar)
 
     # ------------------------------------------------------------ running
     def pick_file(self):
@@ -201,6 +207,7 @@ class SetPage(QWidget):
 
     def _count(self):
         self.count.setText(f"{self.model.rowCount()} tracks")
+        self.add_bar.setVisible(self.model.rowCount() > 0)
 
     # ------------------------------------------------------------ editing the result
     def menu(self, pos):
@@ -245,6 +252,6 @@ class SetPage(QWidget):
         self.changed.emit()
         QMessageBox.information(self, "Added to your playlists",
                                 f"The playlist ‘{name}’ has these {len(tracks)} tracks ({added} new, {reused} you "
-                                "already had).\n\nIt opens now: press the green button to look for them "
+                                "already had).\n\nIt opens now: press “Find these songs” to look for them "
                                 "on Soulseek.")
         self.playlist_created.emit(pid)

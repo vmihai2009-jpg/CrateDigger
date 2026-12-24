@@ -3,39 +3,27 @@ from __future__ import annotations
 
 import html
 import logging
-import shutil
-import subprocess
-import tempfile
-import time
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QTimer, Signal
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QInputDialog, QLabel,
-                               QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton, QSplitter, QTextBrowser,
-                               QVBoxLayout, QWidget)
+                               QLineEdit, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSplitter,
+                               QTextBrowser, QVBoxLayout, QWidget)
 
-from ..core.audio_analysis import FFMPEG
 from ..core.db import loads
 from ..core.service import AUTH_BASES
 from ..core.text import path_parts
 from . import theme
-from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av, open_path,
+from .common import (PLAY_COL, Col, DictTableModel, button, fmt_dur, fmt_size, hbox, make_table, needs_fresh_av,
                      reveal_in_finder, run_bg, score_color, selected_rows, set_rows_keep)
+from .icons import icon
+from .player import FILE, PREVIEW, add_play_buttons, open_elsewhere, same, song
 from .playlist import STATUS_COLORS as TRACK_COLORS, plain_status, status_key, track_rows
 
 log = logging.getLogger(__name__)
-LISTEN_S = 90   # seconds played before it stops by itself
-SKIP_S = 30     # what the arrow keys jump
-
-
-def cut_clip(path: str, start: float, out: str) -> str:
-    """Write the part of the song from `start` on as a plain WAV, which the Mac's own player can play at once."""
-    p = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-y", "-ss", f"{start:.1f}", "-i", path, "-t", str(LISTEN_S),
-                        "-vn", "-ac", "2", "-ar", "44100", "-f", "wav", out], capture_output=True, text=True, timeout=60)
-    if p.returncode != 0:
-        raise RuntimeError(p.stderr[-300:] or "ffmpeg could not read this file")
-    return out
+SKIP_S = 30             # what the arrow keys jump
+START = -1 / 3          # listening begins a third into the song, past the intro
 
 
 def _quality(r):
@@ -64,7 +52,7 @@ def _state(r):
     return r["state"]
 
 
-STATE_COLORS = {"selected": "#C99BF2", "rejected": theme.MUTED, "authorized": theme.INFO, "queued_download": theme.INFO,
+STATE_COLORS = {"selected": theme.READY, "rejected": theme.MUTED, "authorized": theme.INFO, "queued_download": theme.INFO,
                 "downloading": theme.INFO, "downloaded": theme.OK, "failed": theme.BAD}
 
 CAND_COLS = [
@@ -114,12 +102,14 @@ def check_color(r):
 
 
 LEFT_COLS = [
-    Col("Status", "status", width=140, color=check_color, fmt=check_text,
+    PLAY_COL,
+    Col("Title", "title", width=190, fill=True),
+    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=130),
+    Col("Check", "status", width=130, dot=check_color, fmt=check_text,
         tip=lambda r: "\n".join(loads((r.get("file") or {}).get("lf_flags"), []) or []) or None),
-    Col("Match", "best_score", align="right", width=46, fmt=lambda r: _score(r), color=lambda r: score_color(_score(r)),
-        sort=lambda r: _score(r) if _score(r) is not None else -1),
-    Col("Track", "title", fmt=lambda r: f"{r['artists'].replace(';', ', ')} — {r['title']}", width=250),
-    Col("Playlist", "playlists", width=120),
+    Col("Match", "best_score", align="right", width=60, fmt=lambda r: _score(r), color=lambda r: score_color(_score(r)),
+        sort=lambda r: _score(r) if _score(r) is not None else -1, hidden=True),
+    Col("Playlist", "playlists", width=120, hidden=True),
 ]
 
 
@@ -194,12 +184,12 @@ class BulkAuthorizeDialog(PermissionDialog):
             len(plan), parent)
 
 
-VIEWS = [("files", "Files to approve"), ("choose", "Choose a copy"), ("missing", "Not found"), ("all", "All tracks")]
+VIEWS = [("files", "To approve"), ("choose", "Choose a copy"), ("missing", "Not found"), ("all", "All songs")]
 EMPTY = {
     "files": "Nothing is waiting for your approval.\n\nDownloads appear here when they finish.",
-    "choose": "No track needs a choice from you.",
-    "missing": "Every track you searched for was found.",
-    "all": "No tracks yet. Add a playlist first.",
+    "choose": "No song needs a choice from you.",
+    "missing": "Every song you searched for was found.",
+    "all": "No songs yet. Add a playlist first.",
 }
 
 
@@ -207,9 +197,10 @@ class ReviewPage(QWidget):
     changed = Signal()
     show_download = Signal(int)
 
-    def __init__(self, svc, parent=None):
+    def __init__(self, svc, player, parent=None):
         super().__init__(parent)
-        self.svc = svc
+        self.svc, self.player = svc, player
+        self._heard: dict | None = None     # the song the list last moved to because it plays
         self.track_id: int | None = None
         self._shown_track: int | None = None
         self._row = 0                       # where the user was in the list: the next track moves up into this row
@@ -218,32 +209,28 @@ class ReviewPage(QWidget):
         self._running = False
         self._stop = False
         self._undo: list[tuple[str, str, list]] = []    # (what, text, data), latest last
-        self._player: subprocess.Popen | None = None
-        self._playing = ""
-        self._play_from = self._play_began = 0.0    # where in the song it started, and when
-        self._play_ask = 0                          # the latest request to play; older ones are dropped
-        self._clips = tempfile.TemporaryDirectory(prefix="cratedigger-listen-")
         self._rescored = False
         self.workers = []
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(26, 22, 26, 8)
+        lay.setSpacing(12)
         title = QLabel("Review")
         title.setObjectName("h1")
         self.tabs = {}
         group = QButtonGroup(self)
         for key, text in VIEWS:
             b = self.tabs[key] = QPushButton(text)
+            b.setObjectName("tab")
             b.setCheckable(True)
             b.setAutoDefault(False)
             group.addButton(b)
             b.clicked.connect(lambda _=False, k=key: self.set_scope(k))
         self.tabs["files"].setChecked(True)
-        self.scan_btn = QPushButton("Find files I already have")
-        self.scan_btn.setToolTip("Look through your downloads folders and the music you already have (see Settings) for songs that match your playlists. "
-                                 "Nothing there is changed; matches appear under “Files to approve”.")
-        self.scan_btn.clicked.connect(lambda: self.scan())
-        lay.addWidget(hbox(title, None, *self.tabs.values(), None, self.scan_btn))
+        self.scan_btn = button("Find files I already have", self.scan, "Look through your downloads folders and the music you "
+                               "already have (see Settings) for songs that match your playlists. Nothing there is changed; "
+                               "matches appear under “To approve”.")
+        lay.addWidget(hbox(title, None, self.scan_btn))
+        lay.addWidget(hbox(*self.tabs.values(), None, spacing=4))
 
         # result bar: what just happened, progress, stop, undo
         self.result = QLabel()
@@ -255,7 +242,6 @@ class ReviewPage(QWidget):
         self.b_undo = QPushButton("Undo")
         self.b_undo.clicked.connect(self.undo)
         self.b_every = QPushButton("Approve all")
-        self.b_every.setObjectName("primary")
         self.b_every.setToolTip("Add every file in this list, also those with warnings or a weak match. Only files that "
                                 "fail the virus scan or are already in your library stay out. Undo takes them all back")
         self.b_every.clicked.connect(lambda: self.approve_every())
@@ -269,9 +255,10 @@ class ReviewPage(QWidget):
         left = QWidget()
         ll = QVBoxLayout(left)
         ll.setContentsMargins(0, 0, 0, 0)
+        ll.setSpacing(10)
         self.tmodel = DictTableModel(LEFT_COLS)
         self.tview, self.tproxy = make_table(self.tmodel)
-        self.tview.sortByColumn(-1, Qt.AscendingOrder)  # playlist order until a header is clicked
+        add_play_buttons(self.tview, self.tproxy, player, self._song_of, START, space=False)
         self.tview.selectionModel().selectionChanged.connect(self._track_changed)
         self.tview.setContextMenuPolicy(Qt.CustomContextMenu)
         self.tview.customContextMenuRequested.connect(self.track_menu)
@@ -281,56 +268,65 @@ class ReviewPage(QWidget):
         self.empty.setWordWrap(True)
         ll.addWidget(self.tview, 1)
         ll.addWidget(self.empty, 1)
+        left.setMinimumWidth(300)
         split.addWidget(left)
 
-        right = QWidget()
+        right = self.card = QWidget()
+        right.setObjectName("card")
+        right.setAttribute(Qt.WA_StyledBackground)
         rl = QVBoxLayout(right)
-        rl.setContentsMargins(8, 0, 0, 0)
-        rl.setSpacing(6)
-        self.header = QLabel("Select a track")
+        rl.setContentsMargins(20, 18, 20, 14)
+        rl.setSpacing(12)
+        self.header = QLabel("Select a song")
         self.header.setTextFormat(Qt.RichText)
         self.header.setWordWrap(True)
         rl.addWidget(self.header)
+        self.verdict = QLabel()
+        self.verdict.setTextFormat(Qt.RichText)
+        self.verdict.setWordWrap(True)
+        rl.addWidget(self.verdict)
 
-        def button(text, tip, fn, primary=False):
-            b = QPushButton(text)
-            b.setToolTip(tip)
-            b.clicked.connect(lambda: fn())
-            if primary:
-                b.setObjectName("primary")
-            return b
-        self.b_play = button("▶ Play", "Listen, starting a third into the song (Space). ← and → jump 30 seconds", self.preview_file)
-        self.b_approve = button("Approve", "Add to your library, even with warnings: you decide (A or Return). "
-                                "The file is virus-scanned first", self.approve, True)
-        self.b_dl = button("Download this copy…", "Fetch the selected copy (Return)", self.download, True)
-        self.b_reject = button("Reject", "Not this one (R or Delete)", self.reject)
-        self.b_spotify = button("▶ Original", "Hear the original on Spotify", self.preview_spotify)
-        self.b_research = button("Search again…", "Search Soulseek again, with other words if you like", self.research)
-        self.show_hidden = QCheckBox("Show weak && identical copies")
+        self.b_play = button("Play", self.preview_file, "Listen, starting a third into the song (Space)")
+        self.b_play.setMinimumWidth(100)
+        self.b_original = button("Official version", self.play_original, "Hear the official 30-second preview, to check that "
+                                 "this is the right song and version")
+        self.b_approve = button("Approve", self.approve, "Add to your library, even with warnings: you decide (A or Return). "
+                                "The file is virus-scanned first", "primary")
+        self.b_dl = button("Download this copy…", self.download, "Fetch the selected copy (Return)", "primary")
+        self.b_reject = button("Reject", self.reject, "Not this one (R or Delete)")
+        rl.addWidget(hbox(self.b_play, self.b_original, None, self.b_reject, self.b_approve, self.b_dl))
+        self.b_more = QPushButton("Other copies and details")
+        self.b_more.setObjectName("ghost")
+        self.b_more.setCheckable(True)
+        self.b_more.toggled.connect(self._show_more)
+        self.b_research = button("Search again…", self.research, "Search Soulseek again, with other words if you like", "ghost")
+        self.show_hidden = QCheckBox("Also weak and identical copies")
         self.show_hidden.toggled.connect(self.load_candidates)
-        rl.addWidget(hbox(self.b_play, self.b_approve, self.b_dl, self.b_reject, self.b_spotify, self.b_research,
-                          None, self.show_hidden))
+        rl.addWidget(hbox(self.b_more, self.b_research, None, self.show_hidden))
 
         self.cmodel = DictTableModel(CAND_COLS)
         self.cview, self.cproxy = make_table(self.cmodel)
         self.cview.selectionModel().selectionChanged.connect(self._cand_changed)
         self.cview.setContextMenuPolicy(Qt.CustomContextMenu)
         self.cview.customContextMenuRequested.connect(self.menu)
-        csplit = QSplitter(Qt.Vertical)
+        csplit = self.more = QSplitter(Qt.Vertical)
         csplit.addWidget(self.cview)
         self.detail = QTextBrowser()
         self.detail.setOpenLinks(False)
         self._detail_html = ""
         csplit.addWidget(self.detail)
-        csplit.setSizes([330, 230])
-        rl.addWidget(csplit, 1)
+        csplit.setSizes([260, 200])
+        rl.addWidget(csplit, 4)
+        rl.addStretch(1)
         split.addWidget(right)
-        split.setSizes([480, 860])
+        split.setSizes([520, 620])
+        split.setChildrenCollapsible(False)
         lay.addWidget(split, 1)
-        hint = QLabel("Keys: Space plays or stops, ← → jump 30 seconds, A or Return approves, R or Delete rejects, "
-                      "↑ ↓ move. Decide while a song plays and the next one starts.")
-        hint.setObjectName("muted")
+        hint = QLabel("Space plays or pauses, ← and → jump 30 seconds, A approves, R rejects. Decide while a song plays and "
+                      "the next one starts.")
+        hint.setObjectName("small")
         lay.addWidget(hint)
+        player.changed.connect(self._player_changed)
 
         for keys, fn in ((("Space",), self.preview_file), (("A",), self.approve), (("Return", "Enter"), self._main_action),
                          (("R", "Delete", "Backspace"), self.reject),
@@ -339,10 +335,13 @@ class ReviewPage(QWidget):
                 QShortcut(QKeySequence(k), self, activated=lambda f=fn: f(),
                           context=Qt.WidgetWithChildrenShortcut)
         self._show_result()
+        self._show_more(False)
         self._update_buttons()
 
     # ------------------------------------------------------------ loading
     def set_scope(self, scope: str):
+        if (scope == "choose") != (self._scope == "choose"):
+            self.b_more.setChecked(scope == "choose")   # there, the copies are what it is about
         self._scope = scope
         self.tabs[scope].setChecked(True)
         self._row = 0
@@ -356,6 +355,10 @@ class ReviewPage(QWidget):
             return "files"
         return {"choose": "choose", "missing": "missing", "dl_failed": "choose" if r["best_score"] else "missing"}.get(
             status_key(r), "")
+
+    def _show_more(self, on: bool) -> None:
+        self.more.setVisible(on)
+        self.show_hidden.setVisible(on)
 
     def refresh(self):
         if not self._rescored:
@@ -384,11 +387,12 @@ class ReviewPage(QWidget):
         set_rows_keep(self.tview, self.tproxy, shown)
         self.tview.setVisible(bool(shown))
         self.empty.setVisible(not shown)
+        self.card.setVisible(bool(shown))
         self.empty.setText(EMPTY[self._scope])
         self._reselect_track()
         for b in (self.b_every, self.b_all):
-            b.setVisible(self._scope == "files")
-            b.setEnabled(bool(shown) and not self._running)
+            b.setVisible(self._scope == "files" and bool(shown))
+            b.setEnabled(not self._running)
         self.b_every.setText(f"Approve all {len(shown)}" if len(shown) > 1 else "Approve all")
         self.load_candidates()
 
@@ -448,7 +452,8 @@ class ReviewPage(QWidget):
         if t is None:
             self.track_id = self._shown_track = None
             self.cmodel.set_rows([])
-            self.header.setText("Select a track")
+            self.header.setText("Select a song")
+            self.verdict.setText("")
             self._cand_changed()
             return
         rows = [dict(r) for r in self.svc.candidates_for(self.track_id, self.show_hidden.isChecked())]
@@ -458,10 +463,10 @@ class ReviewPage(QWidget):
         facts = [t["album"], fmt_dur((t["duration_ms"] or 0) / 1000), f"{t['tempo']:.0f} BPM" if t["tempo"] else "",
                  t["label"], f"genre: {t['genre_folder'] or 'Unsorted'}"]
         self.header.setText(
-            f"<span style='font-size:15px;font-weight:600'>{html.escape(t['artists'].replace(';', ', '))} — "
-            f"{html.escape(t['title'])}</span><br><span style='color:{theme.MUTED}'>"
-            + html.escape(" · ".join(x for x in facts if x)) +
-            f"<br>Searches: {srch}" + (f" · {hidden} weak or identical copies hidden" if hidden > 0 else "") + "</span>")
+            f"<span style='font-size:20px;font-weight:700'>{html.escape(t['title'])}</span><br>"
+            f"<span style='font-size:14px'>{html.escape(t['artists'].replace(';', ', '))}</span><br>"
+            f"<span style='color:{theme.MUTED}'>" + html.escape(" · ".join(x for x in facts if x)) + "</span>")
+        self._searched = f"Searches: {srch}" + (f". {hidden} weak or identical copies hidden" if hidden > 0 else "")
         fresh = self.track_id != self._shown_track
         if fresh:  # another track: best match first again
             self._shown_track = self.track_id
@@ -491,12 +496,17 @@ class ReviewPage(QWidget):
     def _cand_changed(self, *_):
         self._update_buttons()
         c = self._cand()
+        if self.track_id is not None:
+            color, head, notes = self._judge(c)
+            self.verdict.setText(f"<p style='margin:0'><span style='color:{color}'>●</span> <b>{html.escape(head)}</b></p>"
+                                 + "".join(f"<p style='margin:4px 0 0 0; color:{theme.MUTED}'>{html.escape(x)}</p>"
+                                           for x in notes))
         if not c:
             self._set_detail(f"<span style='color:{theme.MUTED}'>Select a copy to see how well it matches.</span>")
             return
         d = loads(c["score_detail"], {}) or {}
         flags = loads(c["flags"], []) or []
-        lines = [f"<b>Match {c['score']}</b> — artist {d.get('artist', '?')}, title {d.get('title', '?')}, "
+        lines = [f"<b>Match {c['score']} of 100</b>: artist {d.get('artist', '?')}, title {d.get('title', '?')}, "
                  f"duration {d.get('duration', '?')}, version penalty −{d.get('version_penalty', 0)}"
                  + (", album ✓" if d.get("album") else "") + (f", ISRC {d['isrc']}" if d.get("isrc") else "")]
         lines.append(f"<span style='color:{theme.MUTED}'>{html.escape(c['path'])}</span>")
@@ -529,11 +539,47 @@ class ReviewPage(QWidget):
                          "<i>Not verified until it is downloaded and checked.</i>")
         for f in flags:
             lines.append(f"<span style='color:{theme.WARN}'>⚠ {html.escape(f)}</span>")
+        lines.append(f"<span style='color:{theme.MUTED}'>{self._searched}</span>")
         auth = self.svc.authorization_for(c["id"])
         if auth:
             lines.append(f"<span style='color:{theme.INFO}'>Permission: {html.escape(auth['basis'])}"
                          f"{' — ' + html.escape(auth['note']) if auth['note'] else ''} ({auth['created_at']} UTC)</span>")
         self._set_detail("<br>".join(lines))
+
+    def _judge(self, c) -> tuple[str, str, list[str]]:
+        """(colour, verdict, reasons) in plain words, for the copy that is selected."""
+        if c is None:
+            r = next((r for r in self.tmodel.rows if r["id"] == self.track_id), None)
+            if r and status_key(r) in ("new", "searching"):
+                return theme.INFO, plain_status(r), []
+            return theme.WARN, "No copy found", ["Search again with other words, or try later: other people are online then."]
+        facts = ", ".join(x for x in (_quality(c), f"{_kbps(c)} kbps" if _kbps(c) and (c["ext"] or "") == "mp3" else "",
+                                      fmt_dur(c["duration_s"])) if x)
+        flags = list(dict.fromkeys(loads(c["flags"], []) or []))
+        weak = (c["score"] or 0) < 85
+        flags = [x[:1].upper() + x[1:] for x in flags]
+        if weak:
+            flags.append(f"Matches the song you asked for {c['score'] or 0} out of 100")
+        lf = self.svc.local_file_for_candidate(c["id"])
+        if not (c["local_path"] and Path(c["local_path"]).exists()):
+            if c["state"] in ("queued_download", "downloading"):
+                return theme.INFO, "On its way", [facts]
+            if weak:
+                return theme.WARN, "This copy may be another song or version", flags or [facts]
+            return theme.OK, "This copy looks right", [f"{facts}. Not downloaded yet."] + flags
+        if lf is None:
+            return theme.MUTED, "Not checked yet", ["The quality and virus check starts by itself."]
+        if lf["av_status"] in ("infected", "suspicious"):
+            return theme.BAD, "Blocked by the virus scan", ["This file can't be added. Reject it and try another copy."]
+        notes = list(dict.fromkeys([x[:1].upper() + x[1:] for x in loads(lf["flags"], []) or []] + flags))
+        safe = "no virus found" if lf["av_status"] == "clean" else "not virus-scanned yet, that happens when you approve"
+        if lf["verdict"] == "bad":
+            return theme.BAD, "Poor quality", notes + [f"{facts}, {safe}."]
+        if weak:
+            return theme.WARN, "This may be another song or version", notes + [f"{facts}, {safe}."]
+        if lf["verdict"] == "warn" or notes:
+            return theme.WARN, "Right song, but listen first", notes + [f"{facts}, {safe}."]
+        return theme.OK, "Looks right", [f"{facts}, matches the song you asked for, {safe}."]
 
     def _targets(self) -> list[int]:
         """The files Approve and Reject act on: the waiting file of every selected track, or for a single track
@@ -558,9 +604,11 @@ class ReviewPage(QWidget):
                           "Download again…" if state == "downloaded" else "Download this copy…")
         self.b_dl.setEnabled(not many and c is not None and c["source"] == "soulseek")
         self.b_reject.setEnabled(bool(files) if many else c is not None)
-        self.b_play.setEnabled(not many and bool(files))
+        self.b_play.setVisible(bool(files))
+        self.b_play.setEnabled(not many)
+        self.b_original.setEnabled(not many and self.track_id is not None)
         self.b_research.setEnabled(self.track_id is not None)
-        self.b_spotify.setEnabled(self.track_id is not None)
+        self._player_changed()
 
     # ------------------------------------------------------------ approve, reject, undo
     def _main_action(self):
@@ -780,91 +828,69 @@ class ReviewPage(QWidget):
             self.changed.emit()
             self.refresh()
 
-    def preview_spotify(self):
-        from ..core.review import spotify_url
-        t = self.svc.db.one("SELECT spotify_uri FROM tracks WHERE id=?", (self.track_id,))
-        if t and t["spotify_uri"]:
-            # Opens the Spotify app if installed, otherwise the web player
-            subprocess.Popen(["open", t["spotify_uri"]]) if Path("/Applications/Spotify.app").exists() \
-                else open_path(spotify_url(t["spotify_uri"]))
+    # ------------------------------------------------------------ listening
+    @staticmethod
+    def _song_of(r) -> dict:
+        return song(r["id"], r["artists"], r["title"], r["file"]["local_path"] if r["file"] else None)
 
-    def _stop_playing(self):
-        """Close the player this page opened."""
-        self._play_ask += 1
-        self.b_play.setText("▶ Play")
-        self._playing = ""
-        if self._player is not None and self._player.poll() is None:
-            self._player.terminate()
-            self._player.wait(2)
-        self._player = None
+    def _song(self) -> dict | None:
+        """The selected song, with the copy that is selected if it is on this Mac."""
+        r = next((r for r in self.tmodel.rows if r["id"] == self.track_id), None)
+        if r is None:
+            return None
+        s, c = self._song_of(r), self._cand()
+        return {**s, "path": c["local_path"] if c and self._targets() else None}
 
     def listening(self) -> bool:
-        return bool(self._playing) and (self._player is None or self._player.poll() is None)
+        s = self._song()
+        return s is not None and self.player.is_playing(s)
+
+    def _queue_songs(self) -> list[dict]:
+        return [self._song_of(self.tmodel.rows[self.tproxy.mapToSource(self.tproxy.index(i, 0)).row()])
+                for i in range(self.tproxy.rowCount())]
+
+    def play(self):
+        """Play the selected file."""
+        s = self._song()
+        if s and s["path"]:
+            self._heard = s
+            self.player.play(s, self._queue_songs(), start=START)
 
     def preview_file(self):
-        """Space: play the selected file, or stop if it is the one playing."""
-        path = self._play_path()
-        if self.listening() and self._playing == path:
-            self._stop_playing()
-        elif path:
-            self.play()
+        """Space: play or pause the selected song."""
+        s = self._song()
+        if s:
+            self._heard = s
+            self.player.toggle(s, self._queue_songs(), start=START)
 
-    def _play_path(self) -> str:
-        c = self._cand()
-        return c["local_path"] if c and self._targets() else ""
+    def play_original(self):
+        s = self._song()
+        if s:
+            self._heard = s
+            self.player.toggle(s, self._queue_songs(), PREVIEW)
 
-    def play(self, start: float | None = None):
-        """Play the selected file without opening a window, from a third in unless told where."""
-        self._stop_playing()
-        path, c = self._play_path(), self._cand()
-        if not path:
-            return
-        if start is None:
-            lf = self.svc.local_file_for_candidate(c["id"])
-            start = ((lf["duration_s"] if lf else None) or c["duration_s"] or 0) / 3
-        self._playing, self._play_from, self._play_began = path, start, time.monotonic()
-        self.b_play.setText("■ Stop")
-        ask = self._play_ask
-        clip = str(Path(self._clips.name) / f"{ask}.wav")
-
-        def ready(_):
-            if ask != self._play_ask:   # stopped or moved on meanwhile
-                Path(clip).unlink(missing_ok=True)
-                return
-            self._launch([shutil.which("afplay") or "/usr/bin/afplay", clip])
-            self._play_began = time.monotonic()
-            self._watch(ask, clip)
-
-        def fail(msg):
-            log.warning("no clip of %s: %s", path, msg)
-            if ask == self._play_ask:   # let macOS try with its own preview window
-                self._launch(["qlmanage", "-p", path])
-                self._watch(ask, clip)
-        run_bg(cut_clip, path, start, clip, on_done=ready, on_fail=fail)
-
-    def _launch(self, args: list[str]):
-        try:
-            self._player = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError as e:
-            log.warning("cannot play: %s", e)
-            self._stop_playing()
-
-    def _watch(self, ask: int, clip: str):
-        """Put the button back when the player ends by itself, and throw the clip away."""
-        if ask == self._play_ask and self.listening():
-            QTimer.singleShot(300, self, lambda: self._watch(ask, clip))
-            return
-        Path(clip).unlink(missing_ok=True)
-        if ask == self._play_ask:
-            self._stop_playing()
+    def _stop_playing(self):
+        """Only what this page plays: another song goes on."""
+        if self.listening():
+            self.player.stop()
 
     def skip(self, seconds: float):
-        if self.listening() and self._playing == self._play_path():
-            self.play(max(0.0, self._play_from + time.monotonic() - self._play_began + seconds))
+        if self.listening():
+            self.player.skip(seconds)
 
-    def hideEvent(self, e):
-        self._stop_playing()
-        super().hideEvent(e)
+    def _player_changed(self):
+        s, p = self._song(), self.player
+        if self.isVisible() and p.song and not same(p.song, self._heard):   # Next was pressed in the player
+            self._heard = p.song
+            row = self._proxy_row(p.song["track_id"])
+            if row >= 0 and p.song["track_id"] != self.track_id:
+                self.tview.selectRow(row)
+                return
+        on = s is not None and p.is_playing(s)
+        for b, source, text in ((self.b_play, FILE, "Play"), (self.b_original, PREVIEW, "Official version")):
+            now = on and p.source == source
+            b.setText("Pause" if now else text)
+            b.setIcon(icon("pause" if now else "play", theme.TEXT, 14))
 
     def track_menu(self, pos):
         rows = selected_rows(self.tview, self.tproxy)
@@ -872,9 +898,11 @@ class ReviewPage(QWidget):
             return
         m = QMenu(self)
         for b, fn in ((self.b_play, self.preview_file), (self.b_approve, self.approve), (self.b_reject, self.reject),
-                      (self.b_research, self.research)):
+                      (self.b_original, self.play_original), (self.b_research, self.research)):
             if not b.isHidden():
                 m.addAction(b.text(), fn).setEnabled(b.isEnabled())
+        if len(rows) == 1:
+            m.addAction("Look it up online", lambda: open_elsewhere(self.svc, self._song_of(rows[0])))
         if len(rows) == 1 and rows[0]["file"]:
             m.addAction("Open folder", lambda: reveal_in_finder(rows[0]["file"]["local_path"]))
         m.exec(self.tview.viewport().mapToGlobal(pos))

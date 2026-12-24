@@ -50,6 +50,17 @@ def _get(url: str, limit: int = 2 * 1024 * 1024) -> bytes:
     return data
 
 
+def _numbers(title: str) -> list[str]:
+    """Part 1 is not Part 2, and II is not III."""
+    return re.findall(r"\b(?:\d+|i{1,3}|iv|vi{0,3}|ix|x)\b", norm(base_title(title)))
+
+
+def _same_version(track, title: str, seconds: float | None) -> bool:
+    length = (track["duration_ms"] or 0) / 1000
+    return _version(track["title"]) == _version(title) and _numbers(track["title"]) == _numbers(title) and (
+        not (length and seconds) or abs(length - seconds) <= LENGTH_TOLERANCE_S)
+
+
 def _version(title: str) -> tuple[str, str]:
     """What sets this version apart: its kind and the remixer or mix name."""
     desc = version_descriptor(title)
@@ -62,11 +73,7 @@ def same_recording(track, artist: str, title: str, seconds: float | None) -> boo
     theirs = norm(artist)
     if not ours or not any(a and re.search(rf"(?<!\w){re.escape(a)}(?!\w)", theirs) for a in ours):
         return False
-    if fuzz.ratio(norm(base_title(track["title"])), norm(base_title(title))) < 92 or \
-            _version(track["title"]) != _version(title):
-        return False
-    length = (track["duration_ms"] or 0) / 1000
-    return not (length and seconds) or abs(length - seconds) <= LENGTH_TOLERANCE_S
+    return fuzz.ratio(norm(base_title(track["title"])), norm(base_title(title))) >= 92 and _same_version(track, title, seconds)
 
 
 def _deezer(track) -> Preview | None:
@@ -77,7 +84,8 @@ def _deezer(track) -> Preview | None:
     def hit(d) -> Preview | None:
         artist = ", ".join(c["name"] for c in d.get("contributors") or []) or (d.get("artist") or {}).get("name", "")
         return Preview(d["preview"], "Deezer", artist, d.get("title", "")) if d.get("preview") else None
-    if track["isrc"] and (d := answer("track/isrc:" + quote(track["isrc"], safe=""))) and (p := hit(d)):
+    if track["isrc"] and (d := answer("track/isrc:" + quote(track["isrc"], safe=""))) and (p := hit(d)) and \
+            _same_version(track, p.title, d.get("duration")):
         return p
     q = f'artist:"{split_artists(track["artists"])[0]}" track:"{base_title(track["title"])}"'
     for d in answer("search?" + urlencode({"q": q, "limit": 25})).get("data") or []:

@@ -148,18 +148,27 @@ class Engine:
         return min(src.start + self._frame / RATE, self.duration) if src else 0.0
 
     def tick(self) -> None:
-        """Call this a few times a second. Notices the end, and an output that went away (headphones unplugged)."""
+        """Call this a few times a second. Notices the end, and an output that went away (headphones unplugged).
+        PlaybackError: it is paused now, and the message says why."""
         if not self.playing:
             return
         if self.ended:
             if self._src and self._src.start + self._frame / RATE < self.duration - 2 and self._frame >= WINDOW_S * RATE:
                 self._load(self._src.start + WINDOW_S)  # a long set: go on with the next part
             else:
+                src, frames = self._src, self._frame
                 self.pause()
+                if src and (not frames or src.proc.returncode):
+                    raise PlaybackError("The rest of this file cannot be played: it is damaged." if frames else
+                                        "This file cannot be played: it is damaged.")
         elif (self._stream is None or not self._stream.active) and time.monotonic() > self._retry_at:
             self._retry_at = time.monotonic() + 1
             log.info("sound output stopped; opening it again")
-            self._open()
+            try:
+                self._open()
+            except PlaybackError:
+                self.pause()
+                raise
 
     # ------------------------------------------------------------ output
     def _open(self) -> None:
@@ -203,6 +212,7 @@ class Engine:
 
 class AfplayEngine(Engine):
     """The Mac's own player, started again for every jump. The volume cannot change while it plays."""
+    PART_S = 300                        # decoded in one go, before it sounds
 
     def prepare(self, progress=None) -> None:
         self._afplay = shutil.which("afplay") or "/usr/bin/afplay"
@@ -219,7 +229,7 @@ class AfplayEngine(Engine):
         self._halt()
         fd, self._wav = tempfile.mkstemp(prefix="cratedigger-", suffix=".wav")
         os.close(fd)
-        p = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-y", "-ss", f"{self._from:.2f}", "-i", self.path, "-t", "600",
+        p = subprocess.run([FFMPEG, "-v", "error", "-nostdin", "-y", "-ss", f"{self._from:.2f}", "-i", self.path, "-t", str(self.PART_S),
                             "-map", "0:a:0", "-ac", "2", "-ar", str(RATE), self._wav], capture_output=True, text=True)
         if p.returncode:
             raise PlaybackError("This file could not be read.")
@@ -263,8 +273,12 @@ class AfplayEngine(Engine):
 
     def tick(self):
         if self.playing and self._stream is not None and self._stream.poll() is not None:
-            self.pause()
-            self.ended = True
+            if self.position < self.duration - 2 and time.monotonic() - self._began > self.PART_S - 2:
+                self._from = self.position  # a long song: go on with the next part
+                self._launch()
+            else:
+                self.pause()
+                self.ended = True
 
 
 # ------------------------------------------------------------------ waveform

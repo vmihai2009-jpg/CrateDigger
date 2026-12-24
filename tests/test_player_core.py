@@ -188,3 +188,20 @@ def test_download_only_from_known_places(tmp_path, monkeypatch):
     for bad in ("http://cdn.dzcdn.net/a.mp3", "https://evil.test/a.mp3", "https://xdzcdn.net/a.mp3", "file:///etc/passwd"):
         with pytest.raises(previews.PreviewError):
             previews.download(previews.Preview(bad, "Deezer", "a", "t"), tmp_path, "8")
+
+
+@pytest.mark.parametrize("ours, theirs", [("Song Part 1", "Song Part 2"), ("Line II", "Line III")])
+def test_other_part_is_another_song(ours, theirs):
+    t = {"artists": "Mala", "title": ours, "duration_ms": 200000, "isrc": None}
+    assert previews.same_recording(t, "Mala", ours, 200) and not previews.same_recording(t, "Mala", theirs, 200)
+
+
+def test_damaged_file_and_lost_output_say_so(engine, tmp_path):
+    f = tmp_path / "x.mp3"
+    f.write_bytes(b"nothing")
+    engine.play(str(f), 0, 200)
+    engine._src.proc.wait()
+    engine._stream.pull(1)
+    with pytest.raises(playback.PlaybackError, match="damaged"):
+        engine.tick()
+    assert not engine.playing

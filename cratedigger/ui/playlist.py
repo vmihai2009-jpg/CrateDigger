@@ -6,14 +6,16 @@ from pathlib import Path
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QGuiApplication
 from PySide6.QtWidgets import (QComboBox, QDialog, QDoubleSpinBox, QFileDialog, QInputDialog, QLabel, QLineEdit, QMenu,
-                               QMessageBox, QProgressDialog, QPushButton, QVBoxLayout, QWidget)
+                               QMessageBox, QProgressDialog, QPushButton, QSizePolicy, QVBoxLayout, QWidget)
 
 from ..core.quality import TIER_LABELS
 from ..core.text import camelot, key_name
 from . import theme
 from .downloads import reason
-from .common import (Col, DictTableModel, fmt_dur, hbox, is_editing, make_table, needs_fresh_av, open_path,
-                     reveal_in_finder, run_bg, score_color, selected_rows, set_rows_keep, visible_rows)
+from .common import (PLAY_COL, Col, DictTableModel, ElidedLabel, button, column_menu, fmt_dur, hbox, is_editing, make_table,
+                     needs_fresh_av, open_path, reveal_in_finder, run_bg, score_color, selected_rows, set_look,
+                     set_rows_keep, visible_rows)
+from .player import add_play_buttons, open_elsewhere, song
 
 TRACK_SQL = """
 SELECT t.*,
@@ -51,8 +53,8 @@ def track_rows(db, min_score, playlist_id=None):
 STATUS_LABELS = {"new": "Not searched", "searching": "Searching", "ready": "Ready to download", "choose": "Choose a copy",
                  "missing": "Not found", "downloading": "Downloading", "dl_failed": "Download failed",
                  "to_review": "To review", "in_library": "In library"}
-STATUS_COLORS = {"new": theme.MUTED, "searching": theme.INFO, "ready": "#C99BF2", "choose": theme.WARN,
-                 "missing": theme.BAD, "downloading": theme.INFO, "dl_failed": theme.BAD, "to_review": "#C99BF2",
+STATUS_COLORS = {"new": theme.MUTED, "searching": theme.INFO, "ready": theme.READY, "choose": theme.WARN,
+                 "missing": theme.BAD, "downloading": theme.INFO, "dl_failed": theme.BAD, "to_review": theme.READY,
                  "in_library": theme.OK}
 
 
@@ -73,40 +75,78 @@ def plain_status(r) -> str:
     return STATUS_LABELS[key] + (f" {r['dl_pct']}%" if key == "downloading" and r["dl_pct"] else "")
 
 
-def summary_text(counts: dict) -> str:
-    """12 in library · 3 to review · …"""
-    order = ["in_library", "to_review", "downloading", "ready", "choose", "dl_failed", "missing", "searching", "new"]
-    words = {"choose": "need you to choose a copy"}
-    return " · ".join(f"<span style='color:{STATUS_COLORS[k]}'>{counts[k]} {words.get(k, STATUS_LABELS[k].lower())}</span>"
-                      for k in order if counts.get(k))
+def status_text(r) -> str:
+    """plain_status, with the reason why a download failed."""
+    return plain_status(r) + (f": {reason(r['dl_error'])}" if status_key(r) == "dl_failed" else "")
+
+
+def needs_you(r) -> bool:
+    """Nothing more happens with this song until the user does something about it."""
+    return status_key(r) in ("choose", "missing") or (status_key(r) == "dl_failed" and not can_download(r))
 
 
 TRACK_COLS = [
-    Col("#", "n", width=40, align="right"),
-    Col("Status", "status", width=140, color=lambda r: STATUS_COLORS[status_key(r)], fmt=plain_status,
+    PLAY_COL,
+    Col("#", "n", width=44, align="right"),
+    Col("Title", "title", width=260, fill=True),
+    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=200),
+    Col("Status", "status", width=190, dot=lambda r: STATUS_COLORS[status_key(r)], fmt=status_text,
         sort=lambda r: list(STATUS_LABELS).index(status_key(r)),
         tip=lambda r: reason(r["dl_error"]).capitalize() if status_key(r) == "dl_failed" else None),
-    Col("Artist", "artists", fmt=lambda r: r["artists"].replace(";", ", "), width=170),
-    Col("Title", "title", width=220),
-    Col("Album", "album", width=150),
-    Col("Time", "duration_ms", fmt=lambda r: fmt_dur((r["duration_ms"] or 0) / 1000), sort=lambda r: r["duration_ms"] or 0,
-        width=48, align="right"),
     Col("BPM", "tempo", fmt=lambda r: f"{r['tempo']:.0f}" if r["tempo"] else "", sort=lambda r: r["tempo"] or 0,
-        width=44, align="right"),
+        width=56, align="right"),
     Col("Key", "musical_key", fmt=lambda r: f"{camelot(r['musical_key'], r['mode'])} {key_name(r['musical_key'], r['mode'])}".strip(),
-        width=64),
-    Col("Downloaded", "downloaded_at", width=84),
-    Col("Genre", "genre_folder", width=100),
-    Col("Match", "best_score", align="right", width=44, color=lambda r: score_color(r["best_score"]),
-        sort=lambda r: r["best_score"] if r["best_score"] is not None else -1),
-    Col("Quality", "best_tier", fmt=lambda r: TIER_LABELS.get(r["best_tier"], "") if r["best_tier"] else "", width=74,
-        sort=lambda r: r["best_tier"] or 99),
-    Col("Copies", "n_results", align="right", width=56, sort=lambda r: r["n_results"]),
-    Col("Search words", "search_query", width=200, editable=True),
-    Col("Spotify genres", "genres", width=180),
-    Col("Label", "label", width=120),
-    Col("ISRC", "isrc", width=104),
+        width=80),
+    Col("Length", "duration_ms", fmt=lambda r: fmt_dur((r["duration_ms"] or 0) / 1000), sort=lambda r: r["duration_ms"] or 0,
+        width=64, align="right"),
+    Col("Downloaded", "downloaded_at", width=100),
+    Col("Album", "album", width=150, hidden=True),
+    Col("Genre", "genre_folder", width=110, hidden=True),
+    Col("Match", "best_score", align="right", width=60, color=lambda r: score_color(r["best_score"]),
+        sort=lambda r: r["best_score"] if r["best_score"] is not None else -1, hidden=True),
+    Col("Quality", "best_tier", fmt=lambda r: TIER_LABELS.get(r["best_tier"], "") if r["best_tier"] else "", width=90,
+        sort=lambda r: r["best_tier"] or 99, hidden=True),
+    Col("Copies found", "n_results", align="right", width=90, sort=lambda r: r["n_results"], hidden=True),
+    Col("Search words", "search_query", width=200, editable=True, hidden=True),
+    Col("Spotify genres", "genres", width=180, hidden=True),
+    Col("Label", "label", width=120, hidden=True),
+    Col("ISRC", "isrc", width=110, hidden=True),
 ]
+
+WELCOME = ("<p style='font-size:20px; font-weight:600'>Add your first playlist</p>"
+           f"<p style='color:{theme.MUTED}'>CrateDigger reads a Spotify playlist from a CSV file, a small table with the songs "
+           "in it.<br>To get one, open <a style='color:{0}' href='https://exportify.net'>exportify.net</a>, log in with "
+           "Spotify and press Export next to a playlist.<br>Then drop the file anywhere on this window, or choose it here."
+           "</p>").replace("{0}", theme.INFO)
+
+
+class Step(QPushButton):
+    """One step from playlist to rekordbox: its name, how far it is, and a click to do it."""
+
+    def __init__(self, name: str, fn):
+        super().__init__()
+        self.setObjectName("step")
+        self.setFixedHeight(58)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self.name = name
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(14, 8, 10, 8)
+        lay.setSpacing(1)
+        self.head, self.state = QLabel(name), ElidedLabel()
+        self.head.setObjectName("small")
+        self.state.setStyleSheet("font-weight: 600;")
+        for w in (self.head, self.state):
+            w.setAttribute(Qt.WA_TransparentForMouseEvents)
+            lay.addWidget(w)
+        self.clicked.connect(lambda: fn())
+
+    def show_state(self, text: str, look: str = "", enabled: bool = True, tip: str = "", color: str = theme.TEXT) -> None:
+        self.state.setText(text)
+        self.state.setStyleSheet(f"font-weight: 600; color: {color if enabled or color != theme.TEXT else theme.MUTED};")
+        self.setEnabled(enabled)
+        self.setToolTip(tip)
+        self.setAccessibleName(f"{self.name}: {text}")
+        set_look(self, "look", look)
 
 
 def left_out_text(left_out: dict) -> str:
@@ -118,45 +158,62 @@ class PlaylistPage(QWidget):
     open_track = Signal(int)
     changed = Signal()
     navigate = Signal(str)
+    playlists_changed = Signal()
 
-    def __init__(self, svc, parent=None):
+    def __init__(self, svc, player, parent=None):
         super().__init__(parent)
-        self.svc = svc
+        self.svc, self.player = svc, player
+        self.playlist_id: int | None = None     # None: all songs
+        self._need = False                      # only the songs that need the user
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 12)
-        lay.setSpacing(8)
-        title = QLabel("Playlists")
-        title.setObjectName("h1")
-        self.playlist_box = QComboBox()
-        self.playlist_box.setMinimumWidth(260)
-        self.playlist_box.currentIndexChanged.connect(self.refresh)
-        add = QPushButton("Add playlist")
-        m = QMenu(add)
-        m.addAction("From Spotify (CSV files)…", self.import_csv)
-        m.addAction("From a DJ set…", lambda: self.navigate.emit("set"))
-        add.setMenu(m)
-        add.setToolTip("You can also drop CSV files anywhere on this window")
-        more = QPushButton("More")
-        self.more = QMenu(more)
-        self.more.aboutToShow.connect(self._fill_more)
-        more.setMenu(self.more)
-        lay.addWidget(hbox(title, self.playlist_box, add, more, None))
-
+        lay.setContentsMargins(26, 22, 26, 8)
+        lay.setSpacing(14)
+        self.title = ElidedLabel()
+        self.title.setObjectName("h1")
+        self.summary = QLabel()
+        self.summary.setObjectName("muted")
         self.main = QPushButton()
         self.main.setObjectName("primary")
         self.main.clicked.connect(lambda: self._main_fn())
         self._main_fn = lambda: None
-        self.summary = QLabel()
-        self.summary.setTextFormat(Qt.RichText)
-        lay.addWidget(hbox(self.main, self.summary, None, spacing=12))
+        more = QPushButton("More")
+        self.more = QMenu(more)
+        self.more.aboutToShow.connect(self._fill_more)
+        more.setMenu(self.more)
+        self.b_menu = more
+        names = QWidget()
+        names.setObjectName("row")
+        nl = QVBoxLayout(names)
+        nl.setContentsMargins(0, 0, 0, 0)
+        nl.setSpacing(2)
+        nl.addWidget(self.title)
+        nl.addWidget(self.summary)
+        head = hbox(names, more, self.main)
+        head.layout().setStretch(0, 1)
+        lay.addWidget(head)
+
+        self.steps = {"find": Step("1. Find", self._step_find), "download": Step("2. Download", self._step_download),
+                      "review": Step("3. Review", lambda: self.navigate.emit("review:files")),
+                      "send": Step("4. Send to rekordbox", self.send_to_rekordbox),
+                      "you": Step("Needs you", lambda: self.show_needs_you(not self._need))}
+        self.strip = hbox(*self.steps.values(), spacing=10)
+        lay.addWidget(self.strip)
 
         self.text = QLineEdit()
-        self.text.setPlaceholderText("Filter artist / title / label…")
+        self.text.setPlaceholderText("Search in this list")
+        self.text.setClearButtonEnabled(True)
+        self.text.setFixedWidth(280)
         self.text.textChanged.connect(self.apply_filter)
+        self.b_filter = QPushButton("Filter")
+        self.b_filter.setObjectName("ghost")
+        self.b_filter.setCheckable(True)
+        self.b_columns = button("Columns", lambda: column_menu(self.view, self.model, self.b_columns.mapToGlobal(
+            self.b_columns.rect().bottomLeft())), "Choose which columns to see", "ghost")
+        self.b_clear = button("Show all songs", self.clear_filter, kind="ghost")
         self.genre = QComboBox()
         self.genre.currentIndexChanged.connect(self.apply_filter)
         self.status = QComboBox()
-        self.status.addItem("All statuses", None)
+        self.status.addItem("Any status", None)
         for key, text in STATUS_LABELS.items():
             self.status.addItem(text, key)
         self.status.currentIndexChanged.connect(self.apply_filter)
@@ -166,39 +223,54 @@ class PlaylistPage(QWidget):
             b.setRange(0, 250)
             b.setDecimals(0)
             b.setValue(v)
-            b.setFixedWidth(60)
+            b.setFixedWidth(70)
             b.valueChanged.connect(self.apply_filter)
         self.count = QLabel()
         self.count.setObjectName("muted")
-        lay.addWidget(hbox(self.text, self.genre, self.status, QLabel("BPM"), self.bpm_lo, QLabel("–"), self.bpm_hi, self.count))
+        self.tools = hbox(self.text, self.b_filter, self.b_columns, None, self.count, self.b_clear)
+        lay.addWidget(self.tools)
+        self.panel = hbox(self.status, self.genre, QLabel("BPM from"), self.bpm_lo, QLabel("to"), self.bpm_hi, None)
+        self.panel.hide()
+        self.b_filter.toggled.connect(self.panel.setVisible)
+        lay.addWidget(self.panel)
 
         self.model = DictTableModel(TRACK_COLS)
         self.model.edited.connect(self.on_edit)
         self.view, self.proxy = make_table(self.model)
-        self.view.sortByColumn(0, Qt.AscendingOrder)
         self.view.doubleClicked.connect(self.on_double)
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.menu)
+        add_play_buttons(self.view, self.proxy, player, lambda r: song(r["id"], r["artists"], r["title"]))
         lay.addWidget(self.view, 1)
-        self.reload_playlists()
+
+        self.empty = QWidget()
+        el = QVBoxLayout(self.empty)
+        self.empty_text = QLabel()
+        self.empty_text.setAlignment(Qt.AlignCenter)
+        self.empty_text.setOpenExternalLinks(True)
+        self.empty_buttons = hbox(None, button("Choose CSV files…", self.import_csv, kind="primary"),
+                                  button("From a DJ set…", lambda: self.navigate.emit("set")), None)
+        el.addStretch(2)
+        el.addWidget(self.empty_text)
+        el.addWidget(self.empty_buttons)
+        el.addStretch(3)
+        lay.addWidget(self.empty, 1)
 
     # ------------------------------------------------------------ data
     def reload_playlists(self):
-        cur = self.playlist_box.currentData()
-        self.playlist_box.blockSignals(True)
-        self.playlist_box.clear()
-        self.playlist_box.addItem("All tracks", None)
-        for p in self.svc.db.q("SELECT p.*, (SELECT COUNT(*) FROM playlist_tracks WHERE playlist_id=p.id) n "
-                               "FROM playlists p ORDER BY id DESC"):
-            self.playlist_box.addItem(f"{p['name']} ({p['n']})", p["id"])
-        i = self.playlist_box.findData(cur)
-        self.playlist_box.setCurrentIndex(max(i, 0))
-        self.playlist_box.blockSignals(False)
+        """After playlists were added, renamed or deleted."""
+        if self.playlist_id is not None and self.playlist_name() is None:
+            self.playlist_id = None
+        self.playlists_changed.emit()
+
+    def playlist_name(self) -> str | None:
+        return self.svc.db.scalar("SELECT name FROM playlists WHERE id=?", (self.playlist_id,))
 
     def refresh(self):
         if is_editing(self.view):  # never throw away what the user is typing; the next refresh catches up
             return
-        rows = track_rows(self.svc.db, self.svc.settings.min_match_score, self.playlist_box.currentData())
+        rows = track_rows(self.svc.db, self.svc.settings.min_match_score, self.playlist_id)
+        self.title.setText(self.playlist_name() or "All songs")
         set_rows_keep(self.view, self.proxy, rows)
         folders = sorted({r["genre_folder"] or "Unsorted" for r in rows})
         cur = self.genre.currentData()
@@ -218,6 +290,8 @@ class PlaylistPage(QWidget):
         lo, hi = self.bpm_lo.value(), self.bpm_hi.value()
 
         def pred(r):
+            if self._need and not needs_you(r):
+                return False
             if txt and txt not in f"{r['artists']} {r['title']} {r['album']} {r['label']} {r['genres']} " \
                                   f"{r['downloaded_at'] or ''}".lower():
                 return False
@@ -233,34 +307,127 @@ class PlaylistPage(QWidget):
         self.proxy.predicate = pred
         self.proxy.invalidate()
         shown, total = self.proxy.rowCount(), self.model.rowCount()
-        self.count.setText(f"{shown} of {total} shown" if shown < total else "")
+        filtered = shown < total or self._need
+        self.count.setText(f"{shown} of {total} songs shown" if filtered else "")
+        self.b_clear.setVisible(filtered)
+        n_set = sum((g is not None, st is not None, lo > 0 or hi < 250))
+        self.b_filter.setText(f"Filter ({n_set})" if n_set else "Filter")
+        for w in (self.strip, self.tools):
+            w.setVisible(total > 0)
+        self.b_menu.setVisible(total > 0 or self.playlist_id is not None)
+        self.panel.setVisible(total > 0 and self.b_filter.isChecked())
+        self.view.setVisible(shown > 0)
+        self.empty.setVisible(not shown)
+        any_playlist = bool(self.svc.db.scalar("SELECT COUNT(*) FROM playlists"))
+        self.empty_text.setText("No song fits what you are looking for." if total else
+                                "This playlist is empty." if any_playlist else WELCOME)
+        self.empty_buttons.setVisible(not total and not any_playlist)
         self._update_main()
 
-    def show_playlist(self, playlist_id: int):
+    def clear_filter(self):
+        self._need = False
+        self.text.clear()
+        self.genre.setCurrentIndex(0)
+        self.status.setCurrentIndex(0)
+        self.bpm_lo.setValue(0)
+        self.bpm_hi.setValue(250)
+        self.apply_filter()
+
+    def show_needs_you(self, on: bool = True):
+        self.clear_filter()
+        self._need = on
+        self.apply_filter()
+
+    def show_playlist(self, playlist_id: int | None):
+        if playlist_id != self.playlist_id:
+            self.playlist_id = playlist_id
+            self.clear_filter()
+            self.view.clearSelection()
+            self.view.scrollToTop()
         self.reload_playlists()
-        self.playlist_box.setCurrentIndex(max(0, self.playlist_box.findData(playlist_id)))
         self.refresh()
 
+    # ------------------------------------------------------------ what comes next
+    def _update_steps(self):
+        rows = self.model.rows
+        n, total = Counter(status_key(r) for r in rows), len(rows)
+        ready = sum(map(can_download, rows))
+        need = sum(map(needs_you, rows))
+        lib = n["in_library"]
+        secs = sum(r["duration_ms"] or 0 for r in rows) // 1000
+        self.summary.setText(f"{total} song{'s' if total != 1 else ''}"
+                             + (f", {secs // 3600} h {secs % 3600 // 60} min" if secs >= 3600 else
+                                f", {secs // 60} min" if secs else "") if total else "")
+        done = theme.OK
+        next_ = ("find" if n["new"] or n["searching"] else "download" if ready else "review" if n["to_review"] else
+                 "" if n["choose"] else "download" if n["downloading"] else "send" if lib else "find")
+        sent = self.svc.db.scalar(
+            "SELECT COUNT(DISTINCT l.track_id) FROM rekordbox_sent s JOIN library l ON l.id=s.library_id "
+            + ("JOIN playlist_tracks pt ON pt.track_id=l.track_id AND pt.playlist_id=s.playlist_id WHERE s.playlist_id=?"
+               if self.playlist_id else ""), (self.playlist_id,) if self.playlist_id else ()) or 0
+
+        def put(key, *a, **k):
+            self.steps[key].show_state(a[0], "next" if key == next_ else "", *a[1:], **k)
+        if n["new"]:
+            put("find", f"{n['new']} not searched yet", tip="Look for them on Soulseek")
+        elif n["searching"]:
+            put("find", f"Searching, {n['searching']} to go", False)
+        else:
+            put("find", f"{total - n['missing']} of {total} found", n["missing"] > 0,
+                tip="Search again for the songs that were not found", color=done if not n["missing"] else theme.TEXT)
+        if ready:
+            put("download", f"{ready} ready", tip="Fetch the best copy of every song that was found")
+        elif n["downloading"]:
+            put("download", f"{n['downloading']} on the way", tip="See the downloads")
+        else:
+            have = lib + n["to_review"]
+            put("download", f"{have} of {total} downloaded" if have else "Nothing yet", have > 0, tip="See the downloads",
+                color=done if have == total else theme.TEXT)
+        if n["to_review"]:
+            put("review", f"{n['to_review']} to listen to", tip="Listen to the files that arrived and approve them")
+        else:
+            put("review", f"{lib} approved" if lib else "Nothing yet", False, color=done if lib == total else theme.TEXT)
+        put("send", (f"All {lib} sent" if sent >= lib else f"{lib - sent} to send") if lib else "Nothing yet", lib > 0,
+            tip="Add this playlist to rekordbox", color=done if lib and sent >= lib else theme.TEXT)
+        you = self.steps["you"]
+        you.setVisible(need > 0 or self._need)
+        you.show_state(f"{need} song{'s' if need != 1 else ''} stuck" if need else "Nothing left", "you", color=theme.WARN,
+                       tip="Show all songs again" if self._need else f"{n['choose']} to choose a copy for, {need - n['choose']} not found or failed. Show only these")
+
+    def _step_find(self):
+        if any(r["status"] == "new" for r in self.model.rows):
+            self.clear_filter()
+            self.search_new()
+        else:
+            self.clear_filter()
+            self.status.setCurrentIndex(self.status.findData("missing"))
+            self.b_filter.setChecked(True)
+
+    def _step_download(self):
+        self.clear_filter()
+        if any(map(can_download, self.model.rows)):
+            self.download_ready()
+        else:
+            self.navigate.emit("downloads")
+
     def _update_main(self):
-        """One button for whatever comes next, for the tracks on screen."""
+        """One button for whatever comes next, for the songs on screen."""
+        self._update_steps()
         rows = visible_rows(self.proxy)
         n = Counter(status_key(r) for r in rows)
         ready = sum(map(can_download, rows))
         lost = sum(status_key(r) in ("missing", "dl_failed") and not can_download(r) for r in rows)
-        self.summary.setText(f"{len(rows)} song{'s' if len(rows) != 1 else ''}: {summary_text(n)}" if rows else
-                             "Add a playlist to begin." if not self.model.rows else "No song matches the filter.")
-        whole = self.playlist_box.currentData() is not None and len(rows) == len(self.model.rows)
+        whole = self.playlist_id is not None and len(rows) == len(self.model.rows)
 
-        def set_(text, fn, tip, enabled=True):
+        def set_(text, fn, tip="", enabled=True):
             self.main.setText(text)
             self.main.setToolTip(tip)
             self.main.setEnabled(enabled)
             self._main_fn = fn
-        if not self.model.rows:
-            set_("Add a playlist…", self.import_csv, "Choose one or more Spotify CSV files")
-        elif n["new"]:
-            set_("Get this playlist" if whole and n["new"] == len(rows) else f"Search for {n['new']} new songs"
-                 if n["new"] > 1 else "Search for 1 new song", self.search_new,
+        self.main.setVisible(bool(rows))
+        if n["new"]:
+            set_("Find these songs" if whole and n["new"] == len(rows) else f"Find {n['new']} new songs"
+                 if n["new"] > 1 else "Find 1 new song", self.search_new,
                  "Look for every song on Soulseek. Nothing is downloaded until you say so")
         elif n["searching"]:
             set_(f"Searching, {n['searching']} to go…", lambda: None, "You can go on when the search is finished", False)
@@ -273,18 +440,16 @@ class PlaylistPage(QWidget):
             set_(f"Choose copies for {n['choose']}", lambda: self.navigate.emit("review:choose"),
                  "No copy matched clearly enough to pick it for you")
         elif n["downloading"]:
-            set_("See downloads", lambda: self.navigate.emit("downloads"), "")
-        elif lost:
+            set_("See downloads", lambda: self.navigate.emit("downloads"))
+        elif lost and (self._need or not n["in_library"]):
             set_(f"Search again for {lost}", self.retry, "Try other search words")
         elif rows:
-            set_("Send to Rekordbox", self.send_to_rekordbox, "Everything is in your library")
-        else:
-            set_("Get this playlist", lambda: None, "", False)
+            set_("Send to rekordbox…", self.send_to_rekordbox, "Add this playlist to rekordbox")
 
     def _fill_more(self):
         m = self.more
         m.clear()
-        pid = self.playlist_box.currentData()
+        pid = self.playlist_id
         rows = visible_rows(self.proxy)
         n = Counter(status_key(r) for r in rows)
 
@@ -297,7 +462,7 @@ class PlaylistPage(QWidget):
         act("Stop searching", self.cancel, n["searching"])
         act("Copy the search words", self.copy_queries, rows)
         m.addSeparator()
-        act("Send to Rekordbox", self.send_to_rekordbox)
+        act("Send to rekordbox…", self.send_to_rekordbox)
         act("Copy playlist to a folder or USB stick…", self.copy_to_folder, pid)
         act("Save a report of what was found…", self.save_report, pid)
         m.addSeparator()
@@ -335,6 +500,7 @@ class PlaylistPage(QWidget):
             trouble += [f"{name}, {e}" for e in res.errors]
         if last is not None:
             self.show_playlist(last)
+            self.navigate.emit("playlist")
             self.changed.emit()
         if trouble or len(said) > 1 or (said and ", " in said[0]):  # one new playlist speaks for itself
             more = f"\n…and {len(trouble) - 10} more" if len(trouble) > 10 else ""
@@ -342,7 +508,7 @@ class PlaylistPage(QWidget):
                                     + ("\n\nLeft out:\n" + "\n".join(trouble[:10]) + more if trouble else ""))
 
     def rename_playlist(self):
-        pid = self.playlist_box.currentData()
+        pid = self.playlist_id
         old = self.svc.db.scalar("SELECT name FROM playlists WHERE id=?", (pid,))
         name, ok = QInputDialog.getText(self, "Rename playlist", "Name:", text=old or "")
         if ok and name.strip():
@@ -351,7 +517,7 @@ class PlaylistPage(QWidget):
             self.changed.emit()
 
     def delete_playlist(self):
-        pid = self.playlist_box.currentData()
+        pid = self.playlist_id
         name = self.svc.db.scalar("SELECT name FROM playlists WHERE id=?", (pid,))
         if QMessageBox.question(self, "Delete playlist", f"Delete the playlist “{name}”?\n\nIts songs that are in no "
                                 "other playlist go too, and their searches and downloads stop. Music files are not "
@@ -364,7 +530,7 @@ class PlaylistPage(QWidget):
 
     def save_report(self):
         from ..core.review import write_report
-        open_path(str(write_report(self.svc, self.playlist_box.currentData())))
+        open_path(str(write_report(self.svc, self.playlist_id)))
 
     def _queue(self, ids, **kw):
         n = self.svc.queue_search(ids, **kw)
@@ -415,9 +581,9 @@ class PlaylistPage(QWidget):
 
     # ------------------------------------------------------------ review / bulk / export
     def _playlist_id(self):
-        pid = self.playlist_box.currentData()
+        pid = self.playlist_id
         if pid is None:
-            QMessageBox.information(self, "Choose a playlist", "Pick a playlist in the ‘Playlist’ menu first.")
+            QMessageBox.information(self, "Choose a playlist", "Pick a playlist on the left first.")
         return pid
 
     def download_ready(self):
@@ -444,8 +610,10 @@ class PlaylistPage(QWidget):
         self.navigate.emit("downloads")
 
     def send_to_rekordbox(self):
-        from .library_view import send_to_rekordbox
-        send_to_rekordbox(self, self.svc)
+        from .send import open_send
+        if open_send(self, self.svc, self.playlist_id):
+            self.refresh()
+            self.changed.emit()
 
     def copy_to_folder(self):
         pid = self._playlist_id()
@@ -499,7 +667,7 @@ class PlaylistPage(QWidget):
 
     def on_double(self, idx):
         col = self.model.cols[idx.column()]
-        if col.editable:
+        if col.editable or idx.column() == 0:
             return
         self.open_track.emit(self.model.rows[self.proxy.mapToSource(idx).row()]["id"])
 
@@ -511,6 +679,10 @@ class PlaylistPage(QWidget):
         m = QMenu(self)
         n = len(rows)
         many = f" {n} tracks" if n > 1 else ""
+        one = song(rows[0]["id"], rows[0]["artists"], rows[0]["title"])
+        m.addAction("Play", lambda: self.player.play(one))
+        m.addAction("Look it up online", lambda: open_elsewhere(self.svc, one))
+        m.addSeparator()
         m.addAction(f"Download{many}…", lambda: self.bulk_download([r["id"] for r in rows]))
         path = self.svc.file_for_track(rows[0]["id"])
         a = m.addAction("Open folder", lambda: reveal_in_finder(path))
@@ -526,7 +698,7 @@ class PlaylistPage(QWidget):
         for f in folder_names(self.svc):
             fm.addAction(f, lambda f=f: self.set_folder(rows, f))
         m.addSeparator()
-        label = "Remove from this playlist" if self.playlist_box.currentData() is not None else "Delete from CrateDigger"
+        label = "Remove from this playlist" if self.playlist_id is not None else "Delete from CrateDigger"
         m.addAction(f"{label}{' (' + str(n) + ')' if n > 1 else ''}…", self.remove_selected)
         m.exec(self.view.viewport().mapToGlobal(pos))
 
@@ -534,11 +706,11 @@ class PlaylistPage(QWidget):
         rows = selected_rows(self.view, self.proxy)
         if not rows:
             return
-        pid = self.playlist_box.currentData()
+        pid = self.playlist_id
         n = len(rows)
         what = f"{n} track{'s' if n != 1 else ''}"
         if pid is not None:
-            text = (f"Remove {what} from the playlist ‘{self.playlist_box.currentText().rsplit(' (', 1)[0]}’?\n\n"
+            text = (f"Remove {what} from the playlist ‘{self.playlist_name()}’?\n\n"
                     "Tracks that are in no other playlist are deleted from CrateDigger with their search results, and "
                     "their searches and downloads stop. Files already downloaded or in your library are not touched.")
         else:

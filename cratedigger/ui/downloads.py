@@ -9,8 +9,9 @@ from PySide6.QtWidgets import (QApplication, QComboBox, QLabel, QMenu, QMessageB
 from ..core.db import loads
 from ..core.library import display_artist
 from . import theme
-from .common import (Col, DictTableModel, fmt_size, hbox, make_table, open_path, reveal_in_finder, selected_rows,
+from .common import (PLAY_COL, Col, DictTableModel, fmt_size, hbox, make_table, open_path, reveal_in_finder, selected_rows,
                      set_rows_keep)
+from .player import add_play_buttons, song
 
 # What Nicotine+ and the sharers' programs report, in plain words
 REASONS = {
@@ -64,16 +65,18 @@ def status_color(r) -> str | None:
 
 ORDER = {"active": 0, "stopped": 1, "finished": 2}
 DL_COLS = [
-    Col("Status", "state", fmt=status_text, color=status_color, tip=status_text, width=330,
+    PLAY_COL,
+    Col("Title", "title", width=230, fill=True),
+    Col("Artist", "artists", fmt=lambda r: display_artist(r["artists"] or ""), width=150),
+    Col("Status", "state", fmt=status_text, dot=status_color, tip=status_text, width=290,
         sort=lambda r: f"{ORDER[r['group']]}{100 - (r['dl_percent'] or 0):03d}{status_text(r)}"),
-    Col("Artist", "artists", fmt=lambda r: display_artist(r["artists"] or ""), width=180),
-    Col("Title", "title", width=240),
-    Col("From", "username", width=120, tip=lambda r: "The person sharing this file"),
+    Col("From", "username", width=110, tip=lambda r: "The person sharing this file"),
     Col("Quality", "quality_tier", fmt=lambda r: (loads(r["score_detail"], {}) or {}).get("quality")
-        or (r["ext"] or "").upper(), sort=lambda r: r["quality_tier"] or 99, width=110),
-    Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=70, align="right"),
-    Col("Playlist", "playlists", width=160),
+        or (r["ext"] or "").upper(), sort=lambda r: r["quality_tier"] or 99, width=80),
+    Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=80, align="right"),
+    Col("Playlist", "playlists", width=130),
 ]
+STATUS_COL = 3
 
 
 class ProgressDelegate(QStyledItemDelegate):
@@ -86,7 +89,7 @@ class ProgressDelegate(QStyledItemDelegate):
         proxy = index.model()
         r = proxy.sourceModel().rows[proxy.mapToSource(index).row()]
         if r["dl_status"] == "Transferring" and r["group"] == "active":
-            box = QRectF(option.rect).adjusted(4, option.rect.height() - 4, -8, -1)
+            box = QRectF(option.rect).adjusted(8, option.rect.height() - 5, -8, -2)
             p.fillRect(box, QColor(theme.BG3))
             box.setWidth(box.width() * (r["dl_percent"] or 0) / 100)
             p.fillRect(box, QColor(theme.INFO))
@@ -96,12 +99,12 @@ class DownloadsPage(QWidget):
     changed = Signal()
     open_track = Signal(int)
 
-    def __init__(self, svc, parent=None):
+    def __init__(self, svc, player, parent=None):
         super().__init__(parent)
         self.svc = svc
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(26, 22, 26, 8)
+        lay.setSpacing(12)
         title = QLabel("Downloads")
         title.setObjectName("h1")
         self.show_box = QComboBox()
@@ -131,18 +134,24 @@ class DownloadsPage(QWidget):
         nico.clicked.connect(lambda: open_path("/Applications/Nicotine+.app"))
         self.count = QLabel()
         self.count.setObjectName("muted")
-        lay.addWidget(hbox(self.b_cancel, self.b_other, self.b_again, self.b_choose, self.b_remove, None, self.count, nico))
+        self.hint = QLabel("Select a download to cancel it, try another copy or ask again.")
+        self.hint.setObjectName("muted")
+        bar = hbox(self.b_cancel, self.b_other, self.b_again, self.b_choose, self.b_remove, self.hint, None, self.count, nico)
+        bar.setMinimumHeight(36)
+        lay.addWidget(bar)
         self.notice = QLabel()
         self.notice.setWordWrap(True)
         lay.addWidget(self.notice)
 
         self.model = DictTableModel(DL_COLS)
         self.view, self.proxy = make_table(self.model)
-        self.view.setItemDelegateForColumn(0, ProgressDelegate(self.view))
-        self.view.verticalHeader().setDefaultSectionSize(26)
-        self.view.sortByColumn(0, Qt.AscendingOrder)
+        self.view.setItemDelegateForColumn(STATUS_COL, ProgressDelegate(self.view))
+        add_play_buttons(self.view, self.proxy, player,
+                         lambda r: song(r["track_id"], r["artists"], r["title"],
+                                        r["local_path"] if r["group"] == "finished" else None))
+        self.view.sortByColumn(STATUS_COL, Qt.AscendingOrder)
         self.view.selectionModel().selectionChanged.connect(lambda *_: self._update_buttons())
-        self.view.doubleClicked.connect(lambda _: self.choose())
+        self.view.doubleClicked.connect(lambda i: i.column() and self.choose())
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.menu)
         lay.addWidget(self.view, 1)
@@ -179,7 +188,7 @@ class DownloadsPage(QWidget):
         shown = self.proxy.rowCount() > 0
         self.view.setVisible(shown)
         self.empty.setVisible(not shown)
-        self.empty.setText("No downloads yet. Start them from a playlist." if not self.model.rows else
+        self.empty.setText("No downloads yet.\n\nOpen a playlist on the left, find its songs and press Download." if not self.model.rows else
                            "Nothing here with this filter.")
         self._update_buttons()
 
@@ -193,6 +202,9 @@ class DownloadsPage(QWidget):
         self.b_again.setEnabled(any(r["group"] == "stopped" for r in rows))
         self.b_choose.setEnabled(len(rows) == 1)
         self.b_remove.setEnabled(any(r["group"] != "active" for r in rows))
+        for b in (self.b_cancel, self.b_other, self.b_again, self.b_choose, self.b_remove):
+            b.setVisible(b.isEnabled())     # only what can be done with the selected ones
+        self.hint.setVisible(not rows and self.proxy.rowCount() > 0)
 
     # ------------------------------------------------------------ actions
     def _after(self):

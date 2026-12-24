@@ -288,11 +288,23 @@ def test_cut_off_halfway_is_put_back(w, tmp_path):
     assert w.contents("Friday")[0] == ["A"]
 
 
+def test_cut_off_and_maybe_used_since(w, tmp_path, monkeypatch):
+    w.song("A")
+    crash(tmp_path)
+    monkeypatch.setattr(rd, "SEND_TAKES_S", -60)    # the files look younger than the send
+    with pytest.raises(rd.Unsure):
+        rd.recover(rd.unfinished(w.backups))
+    rd.recover(rd.unfinished(w.backups), sure=True)
+    assert rd.unfinished(w.backups) is None and rd.read(w.rb).target_named("Friday") is None
+
+
 def test_cut_off_but_rekordbox_used_since(w, tmp_path, monkeypatch):
     w.song("A")
     crash(tmp_path)
-    monkeypatch.setattr(rd, "SEND_TAKES_S", -60)
     backup = rd.unfinished(w.backups)
+    with rd._opened(w.rb) as rb:
+        rb.add_genre("Made since")
+        rb.commit()
     with pytest.raises(rd.RekordboxError, match="as it is"):
         rd.recover(backup)
     assert rd.unfinished(w.backups) is None

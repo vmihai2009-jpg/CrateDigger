@@ -20,6 +20,8 @@ VERSION=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' cratedigger/__init__.py)
 "$PY" -m venv "$RES/venv"
 "$RES/venv/bin/pip" install -q --upgrade pip
 "$RES/venv/bin/pip" install -q -r requirements.txt
+# The player and the rekordbox connection (see core/deps.py). Without them the app fetches them when first used.
+"$RES/venv/bin/pip" install -q sounddevice pyrekordbox==0.5.0 || echo "Skipped the optional packages"
 # 3. icon
 "$RES/venv/bin/python" scripts/make_icon.py cratedigger/resources/icon.png
 cp cratedigger/resources/icon.png "$RES/app/cratedigger/resources/icon.png"

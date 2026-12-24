@@ -894,10 +894,11 @@ class Service:
     def file_to_play(self, track_id: int) -> str | None:
         """The file to listen to: like file_for_track, but never one that the virus scan stopped."""
         p = self.file_for_track(track_id)
-        if not p or not Path(p).exists():
-            return None
-        bad = self.db.scalar("SELECT COUNT(*) FROM local_files WHERE path=? AND av_status IN ('infected','suspicious')", (p,))
-        return None if bad else p
+        return p if p and self.playable(p) else None
+
+    def playable(self, path: str) -> bool:
+        return Path(path).exists() and not self.db.scalar(
+            "SELECT COUNT(*) FROM local_files WHERE path=? AND av_status IN ('infected','suspicious')", (path,))
 
     def pending_files(self) -> list[dict]:
         """One row per track that has a file on disk (downloaded or found by a folder scan) but is not in the

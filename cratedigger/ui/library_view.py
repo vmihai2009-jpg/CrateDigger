@@ -8,33 +8,39 @@ from PySide6.QtWidgets import QCheckBox, QLabel, QLineEdit, QMenu, QMessageBox, 
 from ..core import library as lib
 from ..core import rekordbox
 from . import theme
-from .common import (Col, DictTableModel, fmt_dur, fmt_size, hbox, is_editing, make_table, open_path, reveal_in_finder,
-                     selected_rows, set_rows_keep)
+from .common import (PLAY_COL, Col, DictTableModel, button, column_menu, fmt_dur, fmt_size, hbox, is_editing, make_table,
+                     open_path, reveal_in_finder, selected_rows, set_rows_keep)
+from .player import add_play_buttons, song
 
 LIB_COLS = [
-    Col("Dup", "dup", fmt=lambda r: f"#{r['dup']}" if r.get("dup") else "", color=lambda r: theme.WARN, width=40,
-        sort=lambda r: r.get("dup") or 0),
-    Col("Genre", "genre_folder", width=100, editable=True),
-    Col("Artist", "artist", width=170, editable=True),
-    Col("Title", "title", width=220, editable=True),
-    Col("Downloaded", "downloaded_at", width=84),
-    Col("Album", "album", width=150, editable=True),
-    Col("Label", "label", width=110, editable=True),
-    Col("Year", "year", width=44, editable=True),
-    Col("BPM", "bpm", fmt=lambda r: f"{r['bpm']:.0f}" if r["bpm"] else "", width=44, align="right", editable=True,
+    PLAY_COL,
+    Col("Title", "title", width=260, fill=True, editable=True),
+    Col("Artist", "artist", width=180, editable=True),
+    Col("Genre", "genre_folder", width=130, editable=True),
+    Col("BPM", "bpm", fmt=lambda r: f"{r['bpm']:.0f}" if r["bpm"] else "", width=56, align="right", editable=True,
         sort=lambda r: r["bpm"] or 0),
-    Col("Key", "musical_key", width=40, editable=True),
-    Col("Codec", "codec", width=56),
-    Col("kbps", "bitrate", align="right", width=48),
-    Col("Rate", "sample_rate", fmt=lambda r: f"{r['sample_rate'] / 1000:g}k" if r["sample_rate"] else "", width=44),
-    Col("Length", "duration_s", fmt=lambda r: fmt_dur(r["duration_s"]), sort=lambda r: r["duration_s"] or 0, width=50,
+    Col("Key", "musical_key", width=60, editable=True),
+    Col("Length", "duration_s", fmt=lambda r: fmt_dur(r["duration_s"]), sort=lambda r: r["duration_s"] or 0, width=64,
         align="right"),
-    Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=66, align="right"),
+    Col("Downloaded", "downloaded_at", width=100),
+    Col("Album", "album", width=170, editable=True),
+    Col("Duplicate", "dup", fmt=lambda r: f"#{r['dup']}" if r.get("dup") else "", color=lambda r: theme.WARN, width=80,
+        sort=lambda r: r.get("dup") or 0, hidden=True),
+    Col("Label", "label", width=110, editable=True, hidden=True),
+    Col("Year", "year", width=60, editable=True, hidden=True),
+    Col("Codec", "codec", width=66, hidden=True),
+    Col("kbps", "bitrate", align="right", width=60, hidden=True),
+    Col("Rate", "sample_rate", fmt=lambda r: f"{r['sample_rate'] / 1000:g}k" if r["sample_rate"] else "", width=60,
+        hidden=True),
+    Col("Size", "size", fmt=lambda r: fmt_size(r["size"]), sort=lambda r: r["size"] or 0, width=80, align="right",
+        hidden=True),
     Col("Tags", "tags_written", fmt=lambda r: "✓" if r["tags_written"] else "✗",
-        color=lambda r: theme.OK if r["tags_written"] else theme.BAD, width=36),
+        color=lambda r: theme.OK if r["tags_written"] else theme.BAD, width=50, hidden=True),
     Col("File", "library_path", fmt=lambda r: Path(r["library_path"]).name, tip=lambda r: r["library_path"],
-        color=lambda r: None if r.get("exists") else theme.BAD, width=300),
+        color=lambda r: None if r.get("exists") else theme.BAD, width=300, hidden=True),
 ]
+DUP_COL = next(i for i, c in enumerate(LIB_COLS) if c.key == "dup")
+
 
 def folder_names(svc) -> list[str]:
     """Genres to choose from: those with a rule, and any others in use."""
@@ -55,63 +61,33 @@ def confirm_move(parent, svc, library_ids: list[int]) -> bool:
         "Move anyway?") == QMessageBox.Yes
 
 
-def send_to_rekordbox(parent, svc) -> None:
-    """Write the one rekordbox file. The steps in rekordbox are explained the first time only."""
-    first = not rekordbox.exported_before(svc.settings)
-    try:
-        res = svc.export_rekordbox()
-    except Exception as e:
-        QMessageBox.critical(parent, "Export failed", str(e))
-        return
-    if not res["tracks"]:
-        QMessageBox.information(parent, "Nothing to send yet", "Your library is empty. Approve songs on the Review "
-                                "page first.")
-        return
-    where = " → ".join(["rekordbox xml", *svc.settings.rekordbox_folder_path])
-    msg = f"{res['tracks']} songs in {res['playlists']} playlists are ready for rekordbox, under {where}.\n\n"
-    steps = ("One-time setup in rekordbox:\n"
-             "1. Preferences → View → Layout: tick “rekordbox xml”.\n"
-             "2. Preferences → Advanced → Database → rekordbox xml → Imported Library: choose the file that opens in "
-             "Finder now.\n\n")
-    msg += steps if first else ""
-    msg += ("In rekordbox, click the refresh arrow next to “rekordbox xml”, then right-click a playlist → Import "
-            "Playlist. CrateDigger keeps this file up to date from now on.")
-    if res["missing_files"]:
-        msg += f"\n\n{res['missing_files']} songs were left out because their file is missing."
-    box = QMessageBox(QMessageBox.Information, "Send to rekordbox", msg, QMessageBox.Ok, parent)
-    show = None if first else box.addButton("Show setup steps", QMessageBox.HelpRole)
-    box.exec()
-    if show is not None and box.clickedButton() is show:
-        QMessageBox.information(parent, "Rekordbox setup", steps.strip() + "\n\nThe file is:\n" + res["xml"])
-        first = True
-    if first:
-        reveal_in_finder(res["xml"])
-
-
 class LibraryPage(QWidget):
     changed = Signal()
 
-    def __init__(self, svc, parent=None):
+    def __init__(self, svc, player, parent=None):
         super().__init__(parent)
         self.svc = svc
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(18, 16, 18, 12)
-        lay.setSpacing(8)
+        lay.setContentsMargins(26, 22, 26, 8)
+        lay.setSpacing(12)
         title = QLabel("Library")
         title.setObjectName("h1")
         self.root_label = QLabel()
         self.root_label.setObjectName("muted")
-        lay.addWidget(hbox(title, self.root_label, None))
-
-        export = QPushButton("Send to Rekordbox")
+        export = QPushButton("Send to rekordbox…")
         export.setObjectName("primary")
+        export.setToolTip("Choose playlists and add them to rekordbox")
         export.clicked.connect(self.export)
-        openf = QPushButton("Open library folder")
+        openf = QPushButton("Open folder")
         openf.clicked.connect(lambda: self._open_root())
-        self.only_dups = QCheckBox("Duplicates only")
-        self.only_dups.toggled.connect(self.apply_filter)
+        lay.addWidget(hbox(title, None, openf, export))
+        lay.addWidget(self.root_label)
+        self.only_dups = QCheckBox("Only duplicates")
+        self.only_dups.toggled.connect(self._show_dups)
         self.text = QLineEdit()
-        self.text.setPlaceholderText("Filter…")
+        self.text.setPlaceholderText("Search in your library")
+        self.text.setClearButtonEnabled(True)
+        self.text.setFixedWidth(280)
         self.text.textChanged.connect(self.apply_filter)
         self.count = QLabel()
         self.count.setObjectName("muted")
@@ -119,21 +95,27 @@ class LibraryPage(QWidget):
         self.sort.setToolTip("Songs added before version 0.5.2 are in genre folders. This moves them to where new songs "
                              "go: a folder for the playlist and, in there, one for the day you downloaded them")
         self.sort.clicked.connect(lambda: self.sort_by_date())
-        lay.addWidget(hbox(export, openf, self.sort, None, self.only_dups, self.text, self.count))
-        hint = QLabel("Double-click a cell to edit it. The change is written into the library file; a file that was "
-                      "sent to rekordbox keeps its name, so rekordbox still finds it. Originals are never changed.")
-        hint.setObjectName("muted")
-        lay.addWidget(hint)
+        self.b_columns = button("Columns", lambda: column_menu(self.view, self.model, self.b_columns.mapToGlobal(
+            self.b_columns.rect().bottomLeft())), "Choose which columns to see", "ghost")
+        self.tools = hbox(self.text, self.b_columns, self.only_dups, self.count, None, self.sort)
+        lay.addWidget(self.tools)
 
         self.model = DictTableModel(LIB_COLS)
         self.model.edited.connect(self.on_edit)
         self.view, self.proxy = make_table(self.model)
         self.view.setContextMenuPolicy(Qt.CustomContextMenu)
         self.view.customContextMenuRequested.connect(self.menu)
-        self.empty = QLabel("Your library is empty. Songs arrive here when you approve them on the Review page.")
+        add_play_buttons(self.view, self.proxy, player,
+                         lambda r: song(r["track_id"], r["artist"], r["title"], r["library_path"]))
+        self.empty = QLabel("Your library is empty.\n\nSongs arrive here when you approve them on the Review page.")
         self.empty.setObjectName("muted")
-        lay.addWidget(self.empty)
+        self.empty.setAlignment(Qt.AlignCenter)
+        lay.addWidget(self.empty, 1)
         lay.addWidget(self.view, 1)
+        self.hint = QLabel("Double-click a cell to correct it. The change is written into the library file, never into the "
+                           "original download.")
+        self.hint.setObjectName("small")
+        lay.addWidget(self.hint)
 
     def _open_root(self):
         root = Path(self.svc.settings.library_root).expanduser()
@@ -143,7 +125,7 @@ class LibraryPage(QWidget):
     def refresh(self):
         if is_editing(self.view):
             return
-        self.root_label.setText(f"  {self.svc.settings.library_root}")
+        self.root_label.setText(f"Your finished songs, in {self.svc.settings.library_root}")
         groups = lib.duplicate_groups(self.svc.db)
         rows = []
         for r in self.svc.db.q("SELECT * FROM library ORDER BY genre_folder, artist, title"):
@@ -154,7 +136,14 @@ class LibraryPage(QWidget):
         set_rows_keep(self.view, self.proxy, rows)
         self.apply_filter()
         self.empty.setVisible(not rows)
+        for w in (self.view, self.tools, self.hint):
+            w.setVisible(bool(rows))
         self.sort.setVisible(bool(lib.to_sort(self.svc.db, self.svc.settings)))
+
+    def _show_dups(self, on: bool):
+        self.view.setColumnHidden(DUP_COL, not on)
+        self.view.setColumnWidth(DUP_COL, LIB_COLS[DUP_COL].width)
+        self.apply_filter()
 
     def apply_filter(self):
         t = self.text.text().lower()
@@ -164,7 +153,10 @@ class LibraryPage(QWidget):
                     f"{r['downloaded_at']}".lower())
         self.proxy.invalidate()
         n_d = len({r["dup"] for r in self.model.rows if r.get("dup")})
-        self.count.setText(f"{self.proxy.rowCount()} files" + (f" · {n_d} duplicate groups" if n_d else ""))
+        self.only_dups.setVisible(n_d > 0 or dups)
+        self.only_dups.setText(f"Only duplicates ({n_d})")
+        n = self.proxy.rowCount()
+        self.count.setText(f"{n} song{'s' if n != 1 else ''}")
 
     def on_edit(self, row, key, value):
         v = value.strip()
@@ -273,5 +265,7 @@ class LibraryPage(QWidget):
         self.changed.emit()
 
     def export(self):
-        send_to_rekordbox(self, self.svc)
+        from .send import open_send
+        if open_send(self, self.svc):
+            self.changed.emit()
         self.refresh()

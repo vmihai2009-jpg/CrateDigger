@@ -12,11 +12,13 @@ The library is reached through pyrekordbox, which is fetched the first time it i
 """
 from __future__ import annotations
 
+import importlib.util
 import json
 import logging
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -60,6 +62,10 @@ class Changed(RekordboxError):
 
 class Unfinished(RekordboxError):
     """An earlier send was cut off halfway: call recover() first."""
+
+
+class Unsure(RekordboxError):
+    """recover() cannot tell whether rekordbox was used since: ask the user, then recover(sure=True) or keep()."""
 
 
 class Unsupported(RekordboxError):
@@ -164,6 +170,12 @@ def _check_free(folder: Path) -> None:
 
 def prepare(progress=None) -> None:
     deps.ensure(deps.REKORDBOX, progress, "the rekordbox connection")
+
+
+def ready() -> bool:
+    """False: prepare() has something to fetch first."""
+    deps.add_to_path()
+    return all(importlib.util.find_spec(m.partition(".")[0]) for m in deps.REKORDBOX)
 
 
 def library_folder() -> Path:
@@ -313,14 +325,15 @@ def send(db: Database, requests: list[tuple[int, str | None]], *, use_similar: b
                     undo_info = _undo_info(db, sent)
                     if is_open():
                         raise RekordboxOpen("Rekordbox was opened in the meantime.")
-                    _mark(folder, backup)
+                    count = rb.registry.autoincrement_local_update_count(set_row_usn=True)
+                    _mark(folder, backup, count)
                     writing = True
                 except Exception:
                     rb.rollback()
                     raise
-                rb.commit()
+                rb.commit(autoinc=False)
             _verify(folder, targets)
-            _write(backup / AFTER, {"folder": str(folder), "files": _fingerprint(folder), **undo_info})
+            _write(backup / AFTER, {"folder": str(folder), "files": _fingerprint(folder), "count": count, **undo_info})
             (backup / STARTED).unlink()
         except Exception as e:
             if not writing:
@@ -490,12 +503,29 @@ def _write(path: Path, data: dict) -> None:
     os.replace(tmp, path)
 
 
-def _mark(folder: Path, backup: Path) -> None:
-    _write(backup / STARTED, {"folder": str(folder), "at": time.time()})
+def _mark(folder: Path, backup: Path, count: int) -> None:
+    """count: rekordbox's own number of changes to the library, as it is after ours."""
+    _write(backup / STARTED, {"folder": str(folder), "at": time.time(), "count": count})
+
+
+def _change_count(folder: Path) -> int:
+    """Read from a copy: opening the library itself would already tidy up its files."""
+    from pyrekordbox.masterdb import MasterDatabase
+    with tempfile.TemporaryDirectory(prefix="cratedigger-rb-") as tmp:
+        for name in FILES:
+            if (folder / name).exists():
+                shutil.copy2(folder / name, Path(tmp) / name)
+        rb = MasterDatabase(path=Path(tmp) / DB, db_dir=tmp)
+        try:
+            return rb.get_local_usn()
+        finally:
+            rb.close()
+            rb.engine.dispose()
 
 
 def _restore(folder: Path, backup: Path) -> None:
-    _mark(folder, backup)
+    if not (backup / STARTED).exists():
+        _mark(folder, backup, json.loads((backup / AFTER).read_text("utf-8"))["count"])
     parts = []
     try:
         for name in FILES:  # copy everything first: a full disk must not leave half a library
@@ -528,18 +558,32 @@ def unfinished(backups: Path | None = None) -> Path | None:
     return found[0].parent if found else None
 
 
-def recover(backup: Path | str) -> None:
-    """Put back the library from before a send that was cut off. Refused, once, if rekordbox used the library since."""
+def keep(backup: Path | str) -> None:
+    """Leave the library as it is after a send that was cut off. The backup stays."""
+    os.replace(Path(backup) / STARTED, Path(backup) / KEPT)
+
+
+def recover(backup: Path | str, sure: bool = False) -> None:
+    """Put back the library from before a send that was cut off. Not if rekordbox changed the library since.
+    sure: the user says that rekordbox was not used since."""
+    prepare()
     backup = Path(backup)
     with _lock:
         started = json.loads((backup / STARTED).read_text("utf-8"))
         folder = Path(started["folder"])
         _check_free(folder)
-        newest = max((folder / n).stat().st_mtime for n in FILES if (folder / n).exists())
-        if newest > started["at"] + SEND_TAKES_S:
-            os.replace(backup / STARTED, backup / KEPT)
+        try:
+            changed = _change_count(folder) > started["count"]
+        except Exception as e:  # half a library: nobody can have used it
+            log.info("the cut-off library cannot be read: %s", e)
+            changed, sure = False, True
+        if changed:
+            keep(backup)
             raise RekordboxError("Rekordbox has changed its library since that send was cut off, so CrateDigger leaves it "
                                  f"as it is. The library from before is kept in {backup}.")
+        newest = max((folder / n).stat().st_mtime for n in FILES if (folder / n).exists())
+        if newest > started["at"] + SEND_TAKES_S and not sure:
+            raise Unsure("Was rekordbox opened after CrateDigger stopped?")
         try:
             _restore(folder, backup)
         except OSError as e:
@@ -572,3 +616,16 @@ def undo(db: Database, backup: Path | str) -> None:
                     c.execute("DELETE FROM rekordbox_targets WHERE playlist_id=?", (pid,))
                 else:
                     c.execute("UPDATE rekordbox_targets SET rb_playlist_id=? WHERE playlist_id=?", (before, pid))
+
+
+def last_send(backups: Path | None = None) -> Path | None:
+    """The backup of the last send, if undo() can still take it back."""
+    root = backups or config.APP_DIR / "rekordbox-backups"
+    for done in sorted(root.glob("*/" + AFTER), reverse=True)[:1]:
+        try:
+            after = json.loads(done.read_text("utf-8"))
+            if _fingerprint(Path(after["folder"])) == after["files"]:
+                return done.parent
+        except (OSError, ValueError):
+            log.exception("cannot read %s", done)
+    return None
