@@ -127,7 +127,8 @@ keep that location in the rekordbox file, so their cues and grids are kept.
 CrateDigger writes into rekordbox's own library (`~/Library/Pioneer/rekordbox/master.db`, through
 [pyrekordbox](https://github.com/dylanljones/pyrekordbox)).
 
-* Rekordbox must be closed. If it is open, the window waits and goes on when you quit it.
+* Rekordbox must be closed. If it is open, the window waits and goes on when you quit it. Other apps that read its
+  library, such as DJ Setbox, may stay open: what they change there is never overwritten.
 * It only adds. Songs, cues, grids and playlists that are there already are not changed or removed.
 * Songs rekordbox knows are recognised by their file, or by artist, title and length, and keep their cue points. A song you
   once deleted in rekordbox is not added again; the window says so before you send.

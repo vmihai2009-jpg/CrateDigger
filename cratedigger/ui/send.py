@@ -252,8 +252,6 @@ class SendDialog(QDialog):
                 self.start(str(res))
             elif isinstance(res, rd.Unfinished):
                 self.start()
-            elif isinstance(res, rd.Unsure):
-                self._ask_sure()
             elif isinstance(res, rd.RekordboxError):
                 self._message("That did not work", str(res), xml=isinstance(res, rd.Unsupported), again=True)
             else:
@@ -345,24 +343,9 @@ class SendDialog(QDialog):
             self._message("Taken back", "Your rekordbox library is as it was before that send.")
         self._work("Putting the library back…", rd.undo, self.svc.db, self.backup, done=done, writing=True)
 
-    def recover(self, sure: bool = False) -> None:
-        self._work("Putting the library back…", rd.recover, rd.unfinished(), sure=sure, done=lambda _: self.start(),
+    def recover(self) -> None:
+        self._work("Putting the library back…", rd.recover, rd.unfinished(), done=lambda _: self.start(),
                    writing=True)
-
-    def _ask_sure(self) -> None:
-        box = QMessageBox(QMessageBox.Question, "Rekordbox library", "Did you use rekordbox after CrateDigger stopped?",
-                          QMessageBox.Cancel, self)
-        box.setInformativeText("If you did, putting the library back would lose what you changed there. It is then left as "
-                               "it is, and the playlist of that send may be incomplete.")
-        no = box.addButton("No, put it back", QMessageBox.AcceptRole)
-        yes = box.addButton("Yes, leave it as it is", QMessageBox.ActionRole)
-        box.exec()
-        if box.clickedButton() is no:
-            self.recover(sure=True)
-        else:
-            if box.clickedButton() is yes:
-                rd.keep(rd.unfinished())
-            self.start()
 
     def _wait_then(self, go_on) -> None:
         self._after_quit = go_on

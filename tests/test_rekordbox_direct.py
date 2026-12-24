@@ -166,7 +166,8 @@ def test_two_playlists_into_one(w):
 
 
 def digest(folder):
-    return {f: (folder / f).read_bytes() for f in ("master.db", "masterPlaylists6.xml")}
+    with rd._opened(folder) as rb:
+        return {"master.db": rd._digest(rb), "masterPlaylists6.xml": (folder / "masterPlaylists6.xml").read_text()}
 
 
 @pytest.mark.parametrize("where", ["song", "xml", "check"])
@@ -217,7 +218,7 @@ def test_undo(w, monkeypatch):
 
 def test_refuses(w, monkeypatch):
     w.song("Changes")
-    before = digest(w.rb)
+    before = digest(w.rb)["master.db"]
     with pytest.raises(rd.Changed):
         w.send(expected=[2])
     with pytest.raises(rd.Changed):
@@ -230,7 +231,8 @@ def test_refuses(w, monkeypatch):
     (w.rb / "masterPlaylists6.xml").write_text(XML % "8.0.0")
     with pytest.raises(rd.Unsupported):
         w.send()
-    assert (w.rb / "master.db").read_bytes() == before["master.db"] and not list(w.backups.iterdir())
+    (w.rb / "masterPlaylists6.xml").write_text(XML % "7.0.9")
+    assert digest(w.rb)["master.db"] == before and not list(w.backups.iterdir())
 
 
 def test_only_normal_playlists_are_offered(w):
@@ -290,16 +292,6 @@ def test_cut_off_halfway_is_put_back(w, tmp_path):
     assert rd.unfinished(w.backups) is None and rd.read(w.rb).target_named("Friday") is None
     w.send()
     assert w.contents("Friday")[0] == ["A"]
-
-
-def test_cut_off_and_maybe_used_since(w, tmp_path, monkeypatch):
-    w.song("A")
-    crash(tmp_path)
-    monkeypatch.setattr(rd, "SEND_TAKES_S", -60)    # the files look younger than the send
-    with pytest.raises(rd.Unsure):
-        rd.recover(rd.unfinished(w.backups))
-    rd.recover(rd.unfinished(w.backups), sure=True)
-    assert rd.unfinished(w.backups) is None and rd.read(w.rb).target_named("Friday") is None
 
 
 def test_cut_off_but_rekordbox_used_since(w, tmp_path, monkeypatch):
@@ -415,6 +407,9 @@ def test_a_part_of_rekordbox_has_the_library_open(w, monkeypatch):
         w.send()
 
 
+needs_lsof = pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+
+
 HOLDER = """
 import sys
 sys.path.insert(0, sys.argv[2])
@@ -427,12 +422,18 @@ for line in sys.stdin:
     if what == "write":
         rb.create_playlist("Theirs")
         rb.commit()
+    if what == "rate":          # a change that does not raise rekordbox's own counter
+        rb.session.connection().exec_driver_sql("UPDATE djmdContent SET Rating=3")
+        rb.session.commit()
     rb.session.rollback()
     names = sorted(p.Name for p in rb.get_playlist())
     if what == "keep reading":
         rb.session.connection().exec_driver_sql("BEGIN")
         rb.session.connection().exec_driver_sql("SELECT COUNT(*) FROM djmdContent").all()
-    print("Friday" in names, "Theirs" in names, flush=True)
+    if what == "keep writing":
+        rb.session.connection().exec_driver_sql("BEGIN IMMEDIATE")
+    rated = any(c.Rating == 3 for c in rb.get_content())
+    print("Friday" in names, "Theirs" in names, rated, flush=True)
 """
 
 
@@ -453,25 +454,25 @@ def holder(w):
     p.wait()
 
 
-@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+@needs_lsof
 def test_send_and_undo_while_another_app_has_the_library_open(w, holder):
     w.song("A")
     assert rd._users(w.rb)
     with rd._opened(w.rb) as rb:
         before = rd._digest(rb)
     res = w.send()
-    assert holder("keep reading") == ["True", "False"]
+    assert holder("keep reading") == ["True", "False", "False"]
     assert rd.last_send(w.backups) == Path(res["backup"])
     rd.undo(w.db, res["backup"])
-    assert holder() == ["False", "False"]           # it sees the old library, in the same file
+    assert holder() == ["False", "False", "False"]           # it sees the old library, in the same file
     with rd._opened(w.rb) as rb:
         assert rd._digest(rb) == before
     holder("write")                                 # and can go on with it
     w.send()
-    assert holder() == ["True", "True"]
+    assert holder() == ["True", "True", "False"]
 
 
-@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+@needs_lsof
 def test_undo_after_the_other_app_closed_or_changed_the_library(w, holder):
     w.song("A")
     res = w.send()
@@ -482,20 +483,20 @@ def test_undo_after_the_other_app_closed_or_changed_the_library(w, holder):
         rb.create_playlist("Mine")
         rb.commit()
     assert rd.last_send(w.backups) is None
-    with pytest.raises(rd.RekordboxError, match="changed its library"):
+    with pytest.raises(rd.RekordboxError, match="changed since"):
         rd.undo(w.db, res["backup"])
 
 
-@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+@needs_lsof
 def test_failed_send_is_put_back_while_another_app_has_it_open(w, holder, monkeypatch):
     w.song("A")
     monkeypatch.setattr(rd, "_verify", lambda *a: 1 / 0)
     with pytest.raises(rd.RekordboxError, match="put back as it was"):
         w.send()
-    assert holder() == ["False", "False"] and rd.unfinished(w.backups) is None
+    assert holder() == ["False", "False", "False"] and rd.unfinished(w.backups) is None
 
 
-@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+@needs_lsof
 def test_other_app_changes_the_library_during_the_backup(w, holder, monkeypatch):
     w.song("A")
     real = rd._back_up
@@ -507,4 +508,68 @@ def test_other_app_changes_the_library_during_the_backup(w, holder, monkeypatch)
     monkeypatch.setattr(rd, "_back_up", back_up)
     with pytest.raises(rd.Changed, match="Another app"):
         w.send()
-    assert holder() == ["False", "True"]
+    assert holder() == ["False", "True", "False"]
+
+
+@needs_lsof
+@pytest.mark.parametrize("what, column", [("write", 1), ("rate", 2)])
+def test_what_the_other_app_changed_is_never_lost(w, holder, tmp_path, monkeypatch, what, column):
+    """Whatever goes wrong at that moment: a failed send, an undo, or a send that was cut off."""
+    w.song("A")
+    with monkeypatch.context() as m:
+        m.setattr(rd, "_verify", lambda *a: (holder(what), 1 / 0))
+        with pytest.raises(rd.RekordboxError, match="left as it is"):
+            w.send()
+    assert holder()[column] == "True" and rd.unfinished(w.backups) is None
+
+    tid = rd.read(w.rb).target_named("Friday").id
+    w.song("B")
+    res, real = w.send((w.pid, tid)), rd._unchanged
+    with monkeypatch.context() as m:
+        def unchanged(*a):
+            ok = real(*a)
+            holder("write")
+            return ok
+        m.setattr(rd, "_unchanged", unchanged)
+        with pytest.raises(rd.RekordboxError, match="changed since"):
+            rd.undo(w.db, res["backup"])
+    assert holder()[column] == "True" and rd.unfinished(w.backups) is None
+
+
+@needs_lsof
+@pytest.mark.parametrize("where", ["_verify", "_mark"])
+@pytest.mark.parametrize("what, column", [("write", 1), ("rate", 2)])
+def test_cut_off_and_then_the_other_app_changes_the_library(w, holder, tmp_path, where, what, column):
+    w.song("A")
+    die = "lambda *a: os._exit(9)" if where == "_verify" else "lambda *a, real=rd._mark: (real(*a), os._exit(9))"
+    code = CRASH.replace("aux_files.MasterPlaylistXml.save = lambda self, *a, **k: os._exit(9)", f"rd.{where} = {die}")
+    r = subprocess.run([sys.executable, "-c", code, str(tmp_path)], cwd=Path(__file__).parent.parent, capture_output=True)
+    assert r.returncode == 9
+    holder(what)
+    with pytest.raises(rd.RekordboxError, match="as it is"):
+        rd.recover(rd.unfinished(w.backups))
+    assert holder()[column] == "True" and rd.unfinished(w.backups) is None
+
+
+@needs_lsof
+def test_busy_library_is_said_soon(w, holder):
+    w.song("A")
+    res = w.send()
+    holder("keep writing")
+    with pytest.raises(rd.Busy):
+        rd.undo(w.db, res["backup"])
+    with pytest.raises(rd.Busy):
+        w.send()
+    assert rd.unfinished(w.backups) is None
+    holder()                                        # lets go
+    rd.undo(w.db, res["backup"])
+    assert holder() == ["False", "False", "False"]
+
+
+@needs_lsof
+def test_a_playlist_file_that_changed_since_is_kept(w, monkeypatch):
+    w.song("A")
+    monkeypatch.setattr(rd, "_verify", lambda *a: ((w.rb / rd.LISTS).write_text(XML % "7.1.0"), 1 / 0))
+    with pytest.raises(rd.RekordboxError, match="put back"):
+        w.send()
+    assert "7.1.0" in (w.rb / rd.LISTS).read_text() and rd.read(w.rb).target_named("Friday") is None
