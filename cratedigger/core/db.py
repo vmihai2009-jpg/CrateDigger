@@ -170,6 +170,18 @@ CREATE TABLE IF NOT EXISTS library (
     downloaded_at TEXT,             -- the day the file arrived, in local time (YYYY-MM-DD)
     exported_at TEXT                -- first time rekordbox was told about it: from then on the file keeps its name
 );
+
+-- What was put straight into rekordbox's own library; see core/rekordbox_direct.py.
+CREATE TABLE IF NOT EXISTS rekordbox_targets (
+    playlist_id INTEGER PRIMARY KEY REFERENCES playlists(id) ON DELETE CASCADE,
+    rb_playlist_id TEXT NOT NULL    -- where this playlist went last time
+);
+CREATE TABLE IF NOT EXISTS rekordbox_sent (
+    playlist_id INTEGER REFERENCES playlists(id) ON DELETE CASCADE,
+    library_id INTEGER REFERENCES library(id) ON DELETE CASCADE,
+    sent_at TEXT DEFAULT (datetime('now')),
+    PRIMARY KEY (playlist_id, library_id)
+);
 """
 
 
