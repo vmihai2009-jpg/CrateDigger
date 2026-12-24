@@ -81,6 +81,15 @@ class Unsupported(RekordboxError):
     """No rekordbox library we know how to write to: use the XML file instead."""
 
 
+class Damaged(Unsupported):
+    """The database itself says that its files are broken."""
+
+
+class BadBackup(RekordboxError):
+    def __init__(self, backup: Path):
+        super().__init__(f"The backup from before that send cannot be used, so your rekordbox library was left as it is. ({backup})")
+
+
 # ------------------------------------------------------------------ reading
 @dataclass
 class Target:
@@ -226,9 +235,7 @@ def _opened(folder: Path):
         rb = MasterDatabase(path=folder / DB, db_dir=folder)
     except Exception as e:
         log.exception("cannot open the rekordbox library")
-        if _locked(e):
-            raise Busy()
-        raise Unsupported(f"The rekordbox library could not be opened ({e}).")
+        raise _cannot(e, f"The rekordbox library could not be opened ({e}).")
     try:
         _check_version(rb)
         yield rb
@@ -239,6 +246,14 @@ def _opened(folder: Path):
 
 def _locked(e: Exception) -> bool:
     return "database is locked" in str(e) or "database table is locked" in str(e)
+
+
+def _damaged(e: Exception) -> bool:
+    return "is malformed" in str(e) or "is not a database" in str(e)
+
+
+def _cannot(e: Exception, text: str) -> RekordboxError:
+    return Busy() if _locked(e) else (Damaged if _damaged(e) else Unsupported)(text)
 
 
 def _begin(rb) -> None:
@@ -257,9 +272,7 @@ def _check_version(rb) -> None:
         app = rb.playlist_xml.rekordbox_version if rb.playlist_xml else ""
         db = {str(p.DBVersion) for p in rb.get_property()}
     except Exception as e:
-        if _locked(e):
-            raise Busy()
-        raise Unsupported(f"This rekordbox library could not be read ({e}).")
+        raise _cannot(e, f"This rekordbox library could not be read ({e}).")
     if app.split(".")[0] not in MAJOR_VERSIONS or db != {DB_VERSION}:
         raise Unsupported(f"CrateDigger does not know this version of rekordbox ({app or 'unknown'}, library "
                           f"{', '.join(sorted(db)) or 'unknown'}).")
@@ -388,7 +401,7 @@ def send(db: Database, requests: list[tuple[int, str | None]], *, use_similar: b
                 mark["lists"] = _hash(folder / LISTS)
                 _mark(backup, mark)
             _verify(folder, targets)
-            _write(backup / AFTER, {**mark, "files": _fingerprint(folder), **undo_info})
+            _write(backup / AFTER, {**mark, "files": _fingerprint(folder), "list": db.path, **undo_info})
             (backup / STARTED).unlink()
         except Exception as e:
             if not writing:
@@ -419,6 +432,9 @@ def _put_back_after(e: Exception, folder: Path, backup: Path) -> None:
     try:
         _check_free(folder)
         _restore(folder, backup)
+    except BadBackup as bad:
+        keep(backup)
+        raise RekordboxError(f"Sending did not finish ({why}). {bad}")
     except Touched:
         keep(backup)
         raise RekordboxError(f"Sending did not finish ({why}). Another app changed your rekordbox library at the same time, so "
@@ -428,7 +444,7 @@ def _put_back_after(e: Exception, folder: Path, backup: Path) -> None:
         raise RekordboxError(f"Sending did not finish ({why}), and your rekordbox library could not be put back yet ({now}). "
                              f"Keep rekordbox closed and open this window again to put it back. The library from before "
                              f"is safe in {backup}.")
-    shutil.rmtree(backup, ignore_errors=True)
+    _finished(backup)
     raise RekordboxError(f"Sending did not work, so your rekordbox library was put back as it was. ({why})")
 
 
@@ -630,17 +646,17 @@ def _restore(folder: Path, backup: Path) -> None:
         after = json.loads((backup / AFTER).read_text("utf-8"))
         _mark(backup, {k: after[k] for k in ("folder", "before", "ours", "lists")})
     mark = json.loads((backup / STARTED).read_text("utf-8"))
-    if _broken(folder / LISTS):                 # we were cut off while writing it
-        _replace(folder, backup, LISTS)
-    try:
-        with _opened(folder) as rb:
-            _put_in(rb, backup, mark)
-    except Unsupported:                         # half a library
-        if _users(folder):
-            raise Busy()
-        for name in (DB + "-wal", DB + "-shm"):  # leftovers of that library must not be applied to the old one
-            (folder / name).unlink(missing_ok=True)
-        _replace(folder, backup, *FILES)
+    with _good_copy(backup, mark) as (old, key):    # nothing is touched before this is known to be good
+        if _broken(folder / LISTS):             # we were cut off while writing it
+            _replace(folder, backup, LISTS)
+        try:
+            with _opened(folder) as rb:
+                _put_in(rb, old, key, mark)
+        except Damaged:                         # only then are its files replaced; an unknown version is no damage
+            if _users(folder):
+                raise Busy()
+            _replace(folder, backup, *FILES, aside=backup / "damaged")
+            (backup / KEPT).touch()
     if mark.get("lists", _hash(folder / LISTS)) == _hash(folder / LISTS):
         _replace(folder, backup, LISTS)
     (backup / STARTED).unlink()
@@ -657,7 +673,8 @@ def _broken(lists: Path) -> bool:
         return True
 
 
-def _replace(folder: Path, backup: Path, *names: str) -> None:
+def _replace(folder: Path, backup: Path, *names: str, aside: Path | None = None) -> None:
+    """aside: where the database's files that are there now go."""
     parts = []
     try:
         for name in names:      # copy everything first: a full disk must not leave half a library
@@ -669,41 +686,58 @@ def _replace(folder: Path, backup: Path, *names: str) -> None:
         for tmp, _ in parts:
             tmp.unlink(missing_ok=True)
         raise
+    if aside:
+        aside.mkdir(exist_ok=True)
+        for name in (DB, DB + "-wal", DB + "-shm"):     # what is left of it must not be applied to the old one
+            if (folder / name).exists():
+                shutil.move(folder / name, aside / name)
     for tmp, final in parts:
         os.replace(tmp, final)
 
 
-def _put_in(rb, backup: Path, mark: dict) -> None:
+@contextmanager
+def _good_copy(backup: Path, mark: dict):
+    """(a copy of the library from before our send, its key), once that is known to be complete."""
+    with _copy_of(backup) as tmp:
+        try:
+            with _opened(tmp) as old:           # which also writes its -wal file into master.db
+                good, key = _digest(old) == mark["before"], old.engine.url.password
+        except Exception:
+            log.exception("the backup cannot be read")
+            good = False
+        if not good:
+            raise BadBackup(backup)
+        yield tmp / DB, key
+
+
+def _put_in(rb, old: Path, key: str, mark: dict) -> None:
     """Restore the contents, not the files, because another program may have them open. The check that nobody changed the
     library since and the restore are one transaction."""
-    with _copy_of(backup) as tmp:
-        with _opened(tmp) as old:               # which also writes its -wal file into master.db
-            if _digest(old) != mark["before"]:
-                raise RekordboxError("The backup of the library is damaged.")
-            key = old.engine.url.password
-        run = rb.session.connection().exec_driver_sql
-        rb.session.connection().connection.driver_connection.execute("ATTACH DATABASE ? AS old KEY ?",
-                                                                     (str(tmp / DB), key))
-        try:
-            _begin(rb)
-            now = _digest(rb)
-            if now == mark["before"]:           # it never got there
-                return
-            if now != mark["ours"]:
-                raise Touched("The rekordbox library was changed since.")
-            for (t,) in run("SELECT name FROM main.sqlite_master WHERE type='table'").all():
-                run(f'DELETE FROM main."{t}"')
-                run(f'INSERT INTO main."{t}" SELECT * FROM old."{t}" ORDER BY rowid')
-            if _digest(rb) != mark["before"]:
-                raise RekordboxError("The library could not be put back completely.")
-            rb.session.commit()
-        except Exception as e:
-            if _locked(e):
-                raise Busy()
-            raise
-        finally:
-            rb.session.rollback()
-            rb.session.connection().connection.driver_connection.execute("DETACH DATABASE old")
+    run = rb.session.connection().exec_driver_sql
+    rb.session.connection().connection.driver_connection.execute("ATTACH DATABASE ? AS old KEY ?",
+                                                                 (str(old), key))
+    try:
+        _begin(rb)
+        now = _digest(rb)
+        if now == mark["before"]:           # it never got there
+            return
+        if now != mark["ours"]:
+            raise Touched("The rekordbox library was changed since.")
+        for (t,) in run("SELECT name FROM main.sqlite_master WHERE type='table'").all():
+            run(f'DELETE FROM main."{t}"')
+            run(f'INSERT INTO main."{t}" SELECT * FROM old."{t}" ORDER BY rowid')
+        if _digest(rb) != mark["before"]:
+            raise RekordboxError("The library could not be put back completely.")
+        rb.session.commit()
+    except Exception as e:
+        if _locked(e):
+            raise Busy()
+        if _damaged(e):
+            raise Damaged(str(e))
+        raise
+    finally:
+        rb.session.rollback()
+        rb.session.connection().connection.driver_connection.execute("DETACH DATABASE old")
 
 
 def _forget_old_backups(root: Path) -> None:
@@ -733,13 +767,36 @@ def recover(backup: Path | str) -> None:
         _check_free(folder)
         try:
             _restore(folder, backup)
+        except BadBackup:
+            keep(backup)
+            raise
         except Touched:
             keep(backup)
             raise RekordboxError("The rekordbox library was changed since that send was cut off, by rekordbox or by another "
                                  f"app, so CrateDigger leaves it as it is. The library from before is kept in {backup}.")
         except OSError as e:
             raise RekordboxError(f"The library could not be put back yet ({e}). It is safe in {backup}.")
+        if (backup / AFTER).exists():           # it was an undo that was cut off
+            after = json.loads((backup / AFTER).read_text("utf-8"))
+            _forget_sent(Database(after["list"]), after)
+        _finished(backup)
+
+
+def _finished(backup: Path) -> None:
+    """Throw the backup away, unless it holds the damaged library that it replaced."""
+    (backup / AFTER).unlink(missing_ok=True)
+    if not (backup / KEPT).exists():
         shutil.rmtree(backup, ignore_errors=True)
+
+
+def _forget_sent(db: Database, after: dict) -> None:
+    with db.tx() as c:
+        c.executemany("DELETE FROM rekordbox_sent WHERE playlist_id=? AND library_id=?", after["sent"])
+        for pid, before in after["targets"]:
+            if before is None:
+                c.execute("DELETE FROM rekordbox_targets WHERE playlist_id=?", (pid,))
+            else:
+                c.execute("UPDATE rekordbox_targets SET rb_playlist_id=? WHERE playlist_id=?", (before, pid))
 
 
 def undo(db: Database, backup: Path | str) -> None:
@@ -758,19 +815,13 @@ def undo(db: Database, backup: Path | str) -> None:
             raise since
         try:
             _restore(folder, backup)
-        except (Touched, Busy) as e:            # nothing was changed
+        except RekordboxError as e:             # nothing was changed
             (backup / STARTED).unlink(missing_ok=True)
             raise since if isinstance(e, Touched) else e
         except OSError as e:
             raise RekordboxError(f"The library could not be put back ({e}). The one from before is safe in {backup}.")
+        _forget_sent(db, after)
         (backup / AFTER).unlink()
-        with db.tx() as c:
-            c.executemany("DELETE FROM rekordbox_sent WHERE playlist_id=? AND library_id=?", after["sent"])
-            for pid, before in after["targets"]:
-                if before is None:
-                    c.execute("DELETE FROM rekordbox_targets WHERE playlist_id=?", (pid,))
-                else:
-                    c.execute("UPDATE rekordbox_targets SET rb_playlist_id=? WHERE playlist_id=?", (before, pid))
 
 
 def last_send(backups: Path | None = None) -> Path | None:

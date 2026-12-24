@@ -573,3 +573,61 @@ def test_a_playlist_file_that_changed_since_is_kept(w, monkeypatch):
     with pytest.raises(rd.RekordboxError, match="put back"):
         w.send()
     assert "7.1.0" in (w.rb / rd.LISTS).read_text() and rd.read(w.rb).target_named("Friday") is None
+
+
+@pytest.mark.parametrize("how", ["undo", "recover"])
+def test_a_damaged_backup_never_replaces_a_good_library(w, tmp_path, how):
+    w.song("A")
+    if how == "undo":
+        b = Path(w.send()["backup"])
+    else:
+        crash(tmp_path)
+        b = rd.unfinished(w.backups)
+    f = b / "master.db"
+    f.write_bytes(f.read_bytes()[:5000] + b"\0" * 20000)
+    with pytest.raises(rd.BadBackup):
+        rd.undo(w.db, b) if how == "undo" else rd.recover(b)
+    tid = rd.read(w.rb).target_named("Friday").id
+    w.song("B")
+    w.send((w.pid, tid))                             # and that is no dead end
+
+
+def test_rekordbox_updated_after_a_cut_off_send(w, tmp_path, monkeypatch):
+    from sqlalchemy import text
+    w.song("A")
+    crash(tmp_path)
+    with rd._opened(w.rb) as rb:
+        rb.session.execute(text("UPDATE djmdProperty SET DBVersion='7000'"))
+        rb.session.commit()
+    with pytest.raises(rd.Unsupported):
+        rd.recover(rd.unfinished(w.backups))
+    monkeypatch.setattr(rd, "_check_version", lambda rb: None)
+    assert rd.read(w.rb).target_named("Friday")
+
+
+def test_a_damaged_library_is_replaced_and_kept_aside(w, tmp_path):
+    w.song("A")
+    before = digest(w.rb)
+    crash(tmp_path)
+    b, bad = rd.unfinished(w.backups), b"x" * 5000
+    (w.rb / "master.db").write_bytes(bad)
+    (w.rb / "master.db-wal").unlink(missing_ok=True)
+    rd.recover(b)
+    assert digest(w.rb) == before and (b / "damaged" / "master.db").read_bytes() == bad and not rd.unfinished(w.backups)
+
+
+def test_an_undo_that_was_cut_off_is_finished(w, monkeypatch):
+    class Cut(BaseException):
+        pass
+
+    def cut(*a):
+        raise Cut
+    w.song("A")
+    before = digest(w.rb)
+    b = w.send()["backup"]
+    with monkeypatch.context() as m:
+        m.setattr(rd, "_replace", cut)
+        with pytest.raises(Cut):
+            rd.undo(w.db, b)
+    rd.recover(rd.unfinished(w.backups))
+    assert digest(w.rb) == before and not w.db.scalar("SELECT COUNT(*) FROM rekordbox_sent")

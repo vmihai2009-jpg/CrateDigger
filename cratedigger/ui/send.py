@@ -207,20 +207,24 @@ class SendDialog(QDialog):
         self.b_xml2 = button("Use the rekordbox xml file instead", self.by_xml, XML_TIP)
         self.b_undo = button("Undo this send", self.undo, "Put the rekordbox library back as it was before")
         self.b_fix = button("Put the library back", self.recover, kind="primary")
+        self.b_leave = button("Leave it as it is", self.leave, "Go on with the library as it is now. The one from before that "
+                              "send is kept")
         self.b_again = button("Try again", lambda: self._retry())
         self.b_done = button("Done", self.accept, kind="primary")
-        lay.addWidget(hbox(self.b_undo, self.b_xml2, None, self.b_again, self.b_fix, self.b_done))
+        lay.addWidget(hbox(self.b_undo, self.b_xml2, None, self.b_leave, self.b_again, self.b_fix, self.b_done))
 
     # ------------------------------------------------------------ moving between them
     def _show_busy(self, text: str) -> None:
         self.busy.setText(text)
         self.pages.setCurrentIndex(0)
 
-    def _message(self, head: str, text: str, *, undo=False, xml=False, fix=False, again=False) -> None:
+    def _message(self, head: str, text: str, *, undo=False, xml=False, fix=False, again=False,
+                 leave=False) -> None:
         self._retry = self.start
         self.head.setText(head)
         self.text.setText(text)
-        for b, on in ((self.b_undo, undo), (self.b_xml2, xml), (self.b_fix, fix), (self.b_again, again)):
+        for b, on in ((self.b_undo, undo), (self.b_xml2, xml), (self.b_fix, fix), (self.b_again, again),
+                      (self.b_leave, leave)):
             b.setVisible(on)
         self.b_done.setText("Close" if fix or again or xml else "Done")
         self.pages.setCurrentIndex(3)
@@ -253,7 +257,9 @@ class SendDialog(QDialog):
             elif isinstance(res, rd.Unfinished):
                 self.start()
             elif isinstance(res, rd.RekordboxError):
-                self._message("That did not work", str(res), xml=isinstance(res, rd.Unsupported), again=True)
+                stuck = bool(rd.unfinished())
+                self._message("That did not work", str(res), xml=isinstance(res, rd.Unsupported) and not stuck, again=True,
+                              leave=stuck)
             else:
                 done(res)
 
@@ -346,6 +352,12 @@ class SendDialog(QDialog):
     def recover(self) -> None:
         self._work("Putting the library back…", rd.recover, rd.unfinished(), done=lambda _: self.start(),
                    writing=True)
+
+    def leave(self) -> None:
+        if QMessageBox.question(self, "Leave the library as it is", "The songs of the send that was cut off may be missing or "
+                                "incomplete in rekordbox. Go on with the library as it is?") == QMessageBox.Yes:
+            rd.keep(rd.unfinished())
+            self.start()
 
     def _wait_then(self, go_on) -> None:
         self._after_quit = go_on

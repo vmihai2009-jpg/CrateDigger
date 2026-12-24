@@ -743,3 +743,21 @@ def test_lists_need_no_sideways_scrolling(win, files, app):
                 app.processEvents()
                 QtCore.QThread.msleep(5)
             assert view.horizontalScrollBar().maximum() == 0
+
+
+def test_library_that_cannot_be_put_back_can_be_left(send, app, monkeypatch):
+    d, rd, left = send["dialog"], send["rd"], []
+
+    def recover(*a):
+        raise rd.Unsupported("unknown version")
+    monkeypatch.setattr(rd, "unfinished", lambda *a: None if left else "backup")
+    monkeypatch.setattr(rd, "recover", recover)
+    monkeypatch.setattr(rd, "keep", left.append)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a: QtWidgets.QMessageBox.Yes)
+    d.start()
+    assert not d.b_fix.isHidden() and d.b_leave.isHidden()
+    d.b_fix.click()
+    until(app, lambda: not d.b_leave.isHidden())
+    d.b_leave.click()
+    until(app, lambda: d.pages.currentIndex() == 1)
+    assert left == ["backup"]
