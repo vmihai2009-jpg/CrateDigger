@@ -132,19 +132,28 @@ class SortProxy(QSortFilterProxyModel):
 
 
 class _Fill(QObject):
-    """Keeps one column as wide as there is room for, so that a list needs no sideways scrolling."""
+    """Shares the room that is left among the columns marked fill, so that a list needs no sideways scrolling."""
+    LEAST = 100
 
-    def __init__(self, view: QTableView, col: int):
+    def __init__(self, view: QTableView, cols: list[int]):
         super().__init__(view)
-        self.view, self.col = view, col
-        view.horizontalHeader().sectionResized.connect(lambda i, *_: i != col and self.fit())
+        self.view, self.cols, self._busy = view, cols, False
+        view.horizontalHeader().sectionResized.connect(self.fit)
         view.horizontalHeader().geometriesChanged.connect(self.fit)
 
-    def fit(self) -> None:
+    def fit(self, *_) -> None:
+        if self._busy:
+            return
+        self._busy = True
         h = self.view.horizontalHeader()
-        others = sum(h.sectionSize(i) for i in range(h.count()) if i != self.col)
-        h.resizeSection(self.col, max(110, self.view.viewport().width() - others))
+        cols = [c for c in self.cols if not h.isSectionHidden(c)]
+        room = self.view.viewport().width() - sum(h.sectionSize(i) for i in range(h.count()) if i not in cols)
+        room = max(room - self.LEAST * len(cols), 0)
+        for n, c in enumerate(cols):    # the first one, the title, gets the most
+            share = room if len(cols) == 1 else room * 3 // 5 if n == 0 else room - room * 3 // 5
+            h.resizeSection(c, self.LEAST + share)
         self.view.updateGeometries()    # or the scroll bar stays as it was
+        self._busy = False
 
     def eventFilter(self, _, e):
         if e.type() in (QEvent.Resize, QEvent.Show):
@@ -168,14 +177,14 @@ def make_table(model: DictTableModel, multi=True) -> tuple[QTableView, SortProxy
     view.setTextElideMode(Qt.ElideRight)
     h = view.horizontalHeader()
     h.setSectionResizeMode(QHeaderView.Interactive)
-    fill = next((i for i, c in enumerate(model.cols) if c.fill), None)
-    h.setStretchLastSection(fill is None)   # before hiding any: a stretched one that is hidden keeps taking up room
+    fill = [i for i, c in enumerate(model.cols) if c.fill]
+    h.setStretchLastSection(not fill)   # before hiding any: a stretched one that is hidden keeps taking up room
     h.setHighlightSections(False)
     for i, c in enumerate(model.cols):
         if c.width:
             view.setColumnWidth(i, c.width)
         view.setColumnHidden(i, c.hidden)
-    if fill is not None:
+    if fill:
         view.installEventFilter(_Fill(view, fill))
     if model.cols[0] is PLAY_COL:
         h.setSectionResizeMode(0, QHeaderView.Fixed)

@@ -266,6 +266,8 @@ from cratedigger.core import rekordbox_direct as rd
 from cratedigger.core.db import Database
 from pyrekordbox.masterdb import aux_files
 rd.is_open = lambda: False
+from pyrekordbox.masterdb import database
+database.get_rekordbox_pid = lambda *a: 0
 aux_files.MasterPlaylistXml.save = lambda self, *a, **k: os._exit(9)
 t = Path(sys.argv[1])
 rd.send(Database(t / "c.sqlite3"), [(1, None)], folder=t / "rb", backups=t / "backups")
