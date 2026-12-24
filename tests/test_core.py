@@ -191,14 +191,14 @@ def test_bridge_roundtrip_with_real_nicotine_code(tmp_path):
     plugin.download_finished_notification("alice", best["path"], str(real))
     svc.process_bridge_events()
     assert svc.downloads_to_analyze() == [best["id"]]
+    from cratedigger.core import security
+    security._ENGINE_CACHE = (time.time(), security.EngineInfo(False, message="ClamAV not installed"))  # also where it is
     lid = svc.analyze_candidate(best["id"])
     lf = db.one("SELECT * FROM local_files WHERE id=?", (lid,))
     assert lf["codec"] == "flac" and lf["verdict"] == "ok", lf["flags"]
     before = real.stat().st_mtime_ns, real.read_bytes()[:64]
     # Mandatory security gate: without a working virus scanner nothing gets approved
-    from cratedigger.core import security
     from cratedigger.core.library import SecurityBlocked
-    security._ENGINE_CACHE = (time.time(), security.EngineInfo(False, message="ClamAV not installed"))
     with pytest.raises(SecurityBlocked):
         svc.approve(lid)
     fake = tmp_path / "fakeclamscan"

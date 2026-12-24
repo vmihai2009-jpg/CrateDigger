@@ -104,6 +104,7 @@ class EngineInfo:
     db_age_days: float | None = None
     daemon: bool = False
     message: str = ""
+    fix: str = ""        # a Terminal command that solves it
 
 
 _ENGINE_CACHE: tuple[float, EngineInfo] | None = None
@@ -115,14 +116,18 @@ def _which(name: str) -> str | None:
                                        if Path(p).exists()), None)
 
 
+# installs ClamAV, switches its updater on (Homebrew leaves that to you) and fetches the list of known viruses
+INSTALL = ('brew install clamav && cd "$(brew --prefix)/etc/clamav" && { [ -f freshclam.conf ] || '
+           "sed 's/^Example/#Example/' freshclam.conf.sample > freshclam.conf; } && freshclam")
+
+
 def engine_info(refresh: bool = False) -> EngineInfo:
     global _ENGINE_CACHE
     if _ENGINE_CACHE and not refresh and time.time() - _ENGINE_CACHE[0] < 300:
         return _ENGINE_CACHE[1]
     clamscan = _which("clamscan")
     if not clamscan:
-        info = EngineInfo(False, message="ClamAV not installed — files cannot be approved until it is "
-                                         "(brew install clamav, then run freshclam)")
+        info = EngineInfo(False, message="Not installed. Files can't be approved until it is", fix=INSTALL)
     else:
         info = EngineInfo(True, engine=clamscan)
         try:
@@ -146,9 +151,11 @@ def engine_info(refresh: bool = False) -> EngineInfo:
                 info.daemon, info.engine = True, cd
             if not info.db_version:
                 info.available = False
-                info.message = "ClamAV installed but has no virus database yet — run: freshclam"
+                info.message = "It has no list of known viruses yet"
+                info.fix = "freshclam"
             elif info.db_age_days is not None and info.db_age_days > SIG_DB_STALE_DAYS:
-                info.message = f"ClamAV {info.version}, signatures {info.db_age_days:.0f} days old — run freshclam"
+                info.message = f"Its list of known viruses is {info.db_age_days:.0f} days old"
+                info.fix = "freshclam"
             else:
                 info.message = f"ClamAV {info.version}, signatures {info.db_version} ({info.db_date.strip()})"
     _ENGINE_CACHE = (time.time(), info)

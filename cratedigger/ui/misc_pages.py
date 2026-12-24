@@ -120,7 +120,7 @@ class SettingsPage(QWidget):
         self.svc = svc
         self.on_saved = on_saved
         outer = QVBoxLayout(self)
-        outer.setContentsMargins(18, 16, 18, 12)
+        outer.setContentsMargins(26, 22, 26, 12)
         title = QLabel("Settings")
         title.setObjectName("h1")
         outer.addWidget(title)
@@ -128,6 +128,8 @@ class SettingsPage(QWidget):
         scroll.setWidgetResizable(True)
         body = QWidget()
         lay = QVBoxLayout(body)
+        lay.setContentsMargins(0, 0, 12, 0)
+        body.setMaximumWidth(860)
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
 
@@ -157,9 +159,9 @@ class SettingsPage(QWidget):
                             "CrateDigger puts music. If you change it, songs you already have stay where they are and "
                             "keep working."))
         self.rb_path = QLineEdit()
-        self.rb_path.setToolTip("Where your playlists appear in rekordbox, under “rekordbox xml”. "
+        self.rb_path.setToolTip("Only for the rekordbox xml file: where your playlists appear under “rekordbox xml”. "
                                 "Use / for a folder inside a folder")
-        f1.addRow("Folder in rekordbox", self.rb_path)
+        f1.addRow("Folder in rekordbox xml", self.rb_path)
         self.watch = QPlainTextEdit()
         self.watch.setFixedHeight(60)
         f1.addRow("Downloads folders\n(one per line)", self.watch)
@@ -169,6 +171,14 @@ class SettingsPage(QWidget):
         self.pattern = QLineEdit()
         f1.addRow("File names", self.pattern)
         lay.addWidget(g1)
+
+        g6 = QGroupBox("Listening")
+        v6 = QVBoxLayout(g6)
+        self.previews = QCheckBox("Play official 30-second previews of songs you have no file of yet")
+        v6.addWidget(self.previews)
+        v6.addWidget(muted("When you press Play on such a song, its artist and title are sent to Deezer, and to Apple if Deezer "
+                           "does not have it. Nothing is sent before you press Play, and nothing is kept."))
+        lay.addWidget(g6)
 
         g2 = QGroupBox("Searching and matching")
         f2 = QFormLayout(g2)
@@ -254,6 +264,7 @@ class SettingsPage(QWidget):
         self.auto_min.setValue(s.auto_min_score)
         self.auto_confirm.setChecked(s.auto_approve_best)
         self.check_updates.setChecked(s.check_updates)
+        self.previews.setChecked(s.online_previews)
         self.rules.set_rules(s.genre_rules)
         self._loaded, self._seen = self._values(), asdict(s)
         self.unsaved.hide()
@@ -262,7 +273,8 @@ class SettingsPage(QWidget):
         return (self.library_root.text(), self.rb_path.text(), self.watch.toPlainText(), self.existing.toPlainText(),
                 self.pattern.text(), self.interval.value(), self.window_s.value(), self.maxres.value(), self.tol.value(),
                 self.minscore.value(), self.auto_on.isChecked(), self.auto_basis.currentData(), self.auto_note.text(),
-                self.auto_min.value(), self.auto_confirm.isChecked(), self.check_updates.isChecked(), self.rules.rules())
+                self.auto_min.value(), self.auto_confirm.isChecked(), self.check_updates.isChecked(), self.previews.isChecked(),
+                self.rules.rules())
 
     def refresh(self):
         self.connections.refresh()
@@ -305,7 +317,7 @@ class SettingsPage(QWidget):
             if self.svc.db.scalar("SELECT COUNT(*) FROM library") and QMessageBox.question(
                     self, "New music folder", f"New songs will go to:\n{root}\n\nThe songs you already have stay in "
                     f"{s.library_root} and keep working, also in rekordbox. The rekordbox file moves with the new folder, "
-                    "so choose it again in rekordbox's preferences after your next “Send to Rekordbox”.\n\n"
+                    "so if you use the rekordbox xml file, choose it again in rekordbox's preferences.\n\n"
                     "Change the folder?") != QMessageBox.Yes:
                 return
             s.previous_library_roots = [r for r in dict.fromkeys([str(old), *s.previous_library_roots]) if r != root]
@@ -328,6 +340,7 @@ class SettingsPage(QWidget):
         s.auto_note = self.auto_note.text().strip()
         s.auto_min_score = self.auto_min.value()
         s.check_updates = self.check_updates.isChecked()
+        s.online_previews = self.previews.isChecked()
         s.save()
         moved = self.svc.sort_unsorted() if sort else 0
         if turning_on:

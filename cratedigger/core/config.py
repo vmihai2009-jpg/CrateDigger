@@ -76,6 +76,8 @@ class Settings:
     # Updates: check GitHub Releases at start-up; a version the user chose to skip is not offered again.
     check_updates: bool = True
     skipped_update: str = ""
+    online_previews: bool = True         # play 30-second previews of songs without a file (asks Deezer, then Apple)
+    volume: float = 1.0
     rules_extended = False  # set by load() when the genre rules just grew (not saved: no type annotation)
 
     @classmethod

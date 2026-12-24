@@ -7,11 +7,10 @@ import traceback
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from PySide6.QtCore import (QAbstractTableModel, QModelIndex, QObject, QRunnable, QSortFilterProxyModel, Qt,
-                            QThreadPool, Signal)
+from PySide6.QtCore import (QAbstractTableModel, QEvent, QModelIndex, QObject, QRunnable, QSortFilterProxyModel, Qt,
+                            QThreadPool, QTimer, Signal)
 from PySide6.QtGui import QColor
-from PySide6.QtWidgets import (QAbstractItemView, QFrame, QHBoxLayout, QHeaderView, QLabel, QTableView, QVBoxLayout,
-                               QWidget)
+from PySide6.QtWidgets import QAbstractItemView, QHBoxLayout, QHeaderView, QLabel, QMenu, QPushButton, QTableView, QWidget
 
 from . import theme
 
@@ -30,6 +29,12 @@ class Col:
     width: int | None = None
     align: str = "left"
     editable: bool = False
+    dot: Callable[[dict], str | None] | None = None   # colour of a dot before the text
+    fill: bool = False      # takes the width that the other columns leave
+    hidden: bool = False    # not shown until the user asks for it (right-click the headers)
+
+
+PLAY_COL = Col("", "play", fmt=lambda r: "", width=40, tip=lambda r: "Play")  # see player.add_play_buttons
 
 
 class DictTableModel(QAbstractTableModel):
@@ -54,6 +59,8 @@ class DictTableModel(QAbstractTableModel):
     def headerData(self, section, orientation, role=Qt.DisplayRole):
         if orientation == Qt.Horizontal and role == Qt.DisplayRole:
             return self.cols[section].header
+        if orientation == Qt.Horizontal and role == Qt.TextAlignmentRole:
+            return int((Qt.AlignRight if self.cols[section].align == "right" else Qt.AlignLeft) | Qt.AlignVCenter)
         return None
 
     def flags(self, index):
@@ -78,6 +85,12 @@ class DictTableModel(QAbstractTableModel):
             if v is None:
                 return -1e18 if c.align == "right" else ""
             return v
+        if role == Qt.DecorationRole and c.dot:
+            col = c.dot(row)
+            if col:
+                from .icons import pixmap
+                return pixmap("dot", col, 16)
+            return None
         if role == Qt.ForegroundRole and c.color:
             col = c.color(row)
             return QColor(col) if col else None
@@ -118,29 +131,83 @@ class SortProxy(QSortFilterProxyModel):
         return self.predicate(self.sourceModel().rows[source_row])
 
 
+class _Fill(QObject):
+    """Shares the room that is left among the columns marked fill, so that a list needs no sideways scrolling."""
+    LEAST = 100
+
+    def __init__(self, view: QTableView, cols: list[int]):
+        super().__init__(view)
+        self.view, self.cols, self._busy = view, cols, False
+        view.horizontalHeader().sectionResized.connect(self.fit)
+        view.horizontalHeader().geometriesChanged.connect(self.fit)
+
+    def fit(self, *_) -> None:
+        if self._busy:
+            return
+        self._busy = True
+        h = self.view.horizontalHeader()
+        cols = [c for c in self.cols if not h.isSectionHidden(c)]
+        room = self.view.viewport().width() - sum(h.sectionSize(i) for i in range(h.count()) if i not in cols)
+        room = max(room - self.LEAST * len(cols), 0)
+        for n, c in enumerate(cols):    # the first one, the title, gets the most
+            share = room if len(cols) == 1 else room * 3 // 5 if n == 0 else room - room * 3 // 5
+            h.resizeSection(c, self.LEAST + share)
+        self.view.updateGeometries()    # or the scroll bar stays as it was
+        self._busy = False
+
+    def eventFilter(self, _, e):
+        if e.type() in (QEvent.Resize, QEvent.Show):
+            QTimer.singleShot(0, self, self.fit)
+        return False
+
+
 def make_table(model: DictTableModel, multi=True) -> tuple[QTableView, SortProxy]:
     proxy = SortProxy()
     proxy.setSourceModel(model)
     view = QTableView()
     view.setModel(proxy)
     view.setSortingEnabled(True)
-    view.setAlternatingRowColors(True)
     view.setSelectionBehavior(QAbstractItemView.SelectRows)
     view.setSelectionMode(QAbstractItemView.ExtendedSelection if multi else QAbstractItemView.SingleSelection)
     view.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
     view.verticalHeader().setVisible(False)
-    view.verticalHeader().setDefaultSectionSize(22)
+    view.verticalHeader().setDefaultSectionSize(36)
     view.setShowGrid(False)
     view.setWordWrap(False)
     view.setTextElideMode(Qt.ElideRight)
     h = view.horizontalHeader()
     h.setSectionResizeMode(QHeaderView.Interactive)
-    h.setStretchLastSection(True)
+    fill = [i for i, c in enumerate(model.cols) if c.fill]
+    h.setStretchLastSection(not fill)   # before hiding any: a stretched one that is hidden keeps taking up room
     h.setHighlightSections(False)
     for i, c in enumerate(model.cols):
         if c.width:
             view.setColumnWidth(i, c.width)
+        view.setColumnHidden(i, c.hidden)
+    if fill:
+        view.installEventFilter(_Fill(view, fill))
+    if model.cols[0] is PLAY_COL:
+        h.setSectionResizeMode(0, QHeaderView.Fixed)
+        view.sortByColumn(-1, Qt.AscendingOrder)
+    view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
+    view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
+    h.setContextMenuPolicy(Qt.CustomContextMenu)
+    h.customContextMenuRequested.connect(lambda pos: column_menu(view, model, h.mapToGlobal(pos)))
     return view, proxy
+
+
+def column_menu(view: QTableView, model: DictTableModel, at) -> None:
+    """Choose which columns to see."""
+    m = QMenu(view)
+    m.addSection("Columns")
+    for i, c in enumerate(model.cols):
+        if c.header:
+            a = m.addAction(c.header)
+            a.setCheckable(True)
+            a.setChecked(not view.isColumnHidden(i))
+            a.toggled.connect(lambda on, i=i, c=c: (view.setColumnHidden(i, not on),
+                                                    on and view.columnWidth(i) < 20 and view.setColumnWidth(i, c.width or 100)))
+    m.exec(at)
 
 
 def visible_rows(proxy: SortProxy) -> list[dict]:
@@ -210,7 +277,6 @@ _ACTIVE: set = set()
 
 
 def run_bg(fn, *args, on_done=None, on_fail=None, on_progress=None, **kw) -> Worker:
-    from PySide6.QtCore import QTimer
     w = Worker(fn, *args, with_progress=on_progress is not None, **kw)
     w.setAutoDelete(False)  # Python owns the runnable
     _ACTIVE.add(w)
@@ -231,30 +297,39 @@ def run_bg(fn, *args, on_done=None, on_fail=None, on_progress=None, **kw) -> Wor
 
 
 # ------------------------------------------------------------------ widgets
-class StatCard(QFrame):
-    def __init__(self, label: str, parent=None):
+class ElidedLabel(QLabel):
+    """A one-line label that ends in … when there is no room, instead of pushing its neighbours away."""
+
+    def __init__(self, text: str = "", parent=None):
         super().__init__(parent)
-        self.setObjectName("card")
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(14, 10, 14, 12)
-        lay.setSpacing(2)
-        self.value = QLabel("0")
-        self.value.setObjectName("statValue")
-        self.sub = QLabel("")
-        self.sub.setObjectName("muted")
-        l2 = QLabel(label)
-        l2.setObjectName("statLabel")
-        lay.addWidget(l2)
-        lay.addWidget(self.value)
-        lay.addWidget(self.sub)
+        self._full = ""
+        self.setTextFormat(Qt.PlainText)
+        self.setText(text)
 
-    def set(self, v, sub: str = ""):
-        self.value.setText(str(v))
-        self.sub.setText(sub)
+    def setText(self, text: str) -> None:
+        self._full = text
+        self._fit()
+
+    def _fit(self) -> None:
+        super().setText(self.fontMetrics().elidedText(self._full, Qt.ElideRight, max(self.width(), 10)))
+        super().setToolTip(self._full)
+
+    def resizeEvent(self, e):
+        super().resizeEvent(e)
+        self._fit()
+
+    def minimumSizeHint(self):
+        s = super().minimumSizeHint()
+        s.setWidth(10)
+        return s
+
+    def full_text(self) -> str:
+        return self._full
 
 
-def hbox(*widgets, spacing=6, margins=(0, 0, 0, 0), stretch_at: int | None = None) -> QWidget:
+def hbox(*widgets, spacing=8, margins=(0, 0, 0, 0), stretch_at: int | None = None) -> QWidget:
     w = QWidget()
+    w.setObjectName("row")
     lay = QHBoxLayout(w)
     lay.setContentsMargins(*margins)
     lay.setSpacing(spacing)
@@ -264,6 +339,22 @@ def hbox(*widgets, spacing=6, margins=(0, 0, 0, 0), stretch_at: int | None = Non
         else:
             lay.addWidget(x)
     return w
+
+
+def button(text: str, fn, tip: str = "", kind: str = "") -> QPushButton:
+    b = QPushButton(text)
+    b.setObjectName(kind)
+    b.setToolTip(tip)
+    b.clicked.connect(lambda: fn())
+    return b
+
+
+def set_look(w: QWidget, name: str, value: str) -> None:
+    """Set a property the style sheet looks at."""
+    if w.property(name) != value:
+        w.setProperty(name, value)
+        w.style().unpolish(w)
+        w.style().polish(w)
 
 
 def reveal_in_finder(path: str) -> None:

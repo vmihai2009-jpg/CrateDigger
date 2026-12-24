@@ -71,7 +71,7 @@ This creates `.venv`, installs four dependencies (PySide6-Essentials, mutagen, r
 2. Nicotine+ → Preferences → Plugins → enable **CrateDigger Bridge**.
 3. Make sure Nicotine+ is logged in. The dot at the bottom left turns green.
 
-When an update of CrateDigger brings a newer plugin, the bottom bar says so: Settings → **Update plugin**, then untick
+When an update of CrateDigger brings a newer plugin, the bottom left says so: Settings → **Update plugin**, then untick
 and tick the plugin in Nicotine+.
 
 CrateDigger never sees your Soulseek password; searches run through your existing Nicotine+ session.
@@ -84,38 +84,62 @@ imports them within seconds (or at launch), moves them to `inbox/done/`, and a p
 
 ## Workflow
 
-There are five pages: **Playlists**, **Downloads**, **Review**, **Library** and **Settings**. On Playlists, the green
-button always does the next step for the playlist you are looking at.
+Your playlists are on the left, with **Downloads**, **Review** and **Library** above them. A playlist shows its four steps
+(find, download, review, send to rekordbox) and one green button that does the next one. Songs that are stuck are under
+**Needs you**.
+
+**Listening.** Every song has a play button, and the player at the bottom stays while you work. A song you have a file of
+plays in full, with its waveform. Any other song plays the official 30-second preview from Deezer or Apple Music, and the
+player says so. Only when you press Play is the artist and title sent to them; Settings can turn this off. Copies on
+Soulseek can't be heard before they are downloaded. **Hear the official version** compares your file with the preview.
+Space plays and pauses.
 
 1. **Add playlist**: Spotify CSV files (Exportify-style; you can also drop them on the window) or the tracks heard in a DJ
    set. Adding a playlist with the same name again updates it.
-2. **Get this playlist** searches Soulseek for every song. Searches are paced (one every 6 s by default) and collected
+2. **Find these songs** searches Soulseek for every song. Searches are paced (one every 6 s by default) and collected
    for 30 s each. If nothing good comes back, other search words are tried.
 3. **Download N…** fetches the best copy of every song that was found. You first record why you may have these recordings
    (public domain, Creative Commons, explicit permission…). The plugin refuses downloads without it. The **Downloads**
    page shows every file, why it stopped if it did, and lets you cancel it or try another copy.
-4. **Review**: finished files are virus-scanned and checked (real codec and bitrate, length, sound spectrum). Listen,
-   approve or reject; Space, A and R do the same from the keyboard, and **Undo** takes the last step back. While
-   a song plays, ← and → jump 30 seconds, and the next song starts as soon as you decide. **Approve all** adds the whole
-   list, even files with warnings, but never one the virus scan stops. **Approve only those that pass** leaves files
-   with warnings for you. Songs without a clear match are under **Choose a copy**. **Find files I already have** looks
-   in your downloads folders and existing music, without changing anything there.
+4. **Review**: finished files are virus-scanned and checked (real codec and bitrate, length, sound spectrum), and each gets
+   one plain verdict. Listen, approve or reject; Space, A and R do the same from the keyboard, and **Undo** takes the last
+   step back. While a song plays, ← and → jump 30 seconds, and the next song starts as soon as you decide. **Approve all**
+   adds the whole list, even files with warnings, but never one the virus scan stops. **Approve only those that pass**
+   leaves files with warnings for you. Songs without a clear match are under **Choose a copy**. **Find files I already
+   have** looks in your downloads folders and existing music, without changing anything there.
 5. Approved songs are copied to the one music folder,
    `~/Music/CrateDigger/<Playlist>/<download date>/<Artist - Title>.<ext>`, for example
    `Friday/2026-12-23/Mala - Changes.flac`, and tagged (artist, title, album, genre, BPM, key, ISRC,
    label, year). The original file is not changed.
-6. **Send to Rekordbox** writes `~/Music/CrateDigger/_Rekordbox/CrateDigger.xml` with every playlist and a “By genre”
-   folder (and the same as M3U8 files). From then on the file is kept up to date. In rekordbox: Preferences → Advanced →
-   Database → *rekordbox xml* → choose the file; the playlists appear under “rekordbox xml”. rekordbox's own database is
-   never touched. Once a song was sent, its file keeps its name, so rekordbox still finds it.
+6. **Send to rekordbox…** adds the playlists you tick straight to rekordbox 6 or 7, each to a new playlist or one you have.
+   See below.
 7. For a USB stick: More → **Copy playlist to a folder or USB stick…**
 
 A song in several playlists is filed under the one you added last. Up to version 0.5.1 songs were put in genre folders.
 They stay there until you press **Sort into playlist and date folders…** in the Library. The genre is still used for the
-“By genre” lists in rekordbox. Both the Playlists and the Library page show the day each song was downloaded.
+“By genre” lists in rekordbox. Playlists and the Library show the day each song was downloaded.
 
 Up to version 0.4.8 a playlist could be exported to `~/Tracks/<playlist>/`. Those files stay, and songs exported that way
 keep that location in the rekordbox file, so their cues and grids are kept.
+
+## Sending to rekordbox
+
+CrateDigger writes into rekordbox's own library (`~/Library/Pioneer/rekordbox/master.db`, through
+[pyrekordbox](https://github.com/dylanljones/pyrekordbox)).
+
+* Rekordbox must be closed. If it is open, the window waits and goes on when you quit it. Other apps that read its
+  library, such as DJ Setbox, may stay open: what they change there is never overwritten.
+* It only adds. Songs, cues, grids and playlists that are there already are not changed or removed.
+* Songs rekordbox knows are recognised by their file, or by artist, title and length, and keep their cue points. A song you
+  once deleted in rekordbox is not added again; the window says so before you send.
+* The library is backed up first (the last five are in `~/Library/Application Support/CrateDigger/rekordbox-backups`). A send
+  that fails is taken back completely. **Undo** works until rekordbox changes its library again.
+* New songs have no waveform or beat grid until rekordbox analyses them.
+* With another version of rekordbox, use **the rekordbox xml file instead**: it writes
+  `~/Music/CrateDigger/_Rekordbox/CrateDigger.xml` (and M3U8 files), which is kept up to date from then on. In rekordbox:
+  Preferences → Advanced → Database → *rekordbox xml* → choose the file, then import the playlists under “rekordbox xml”.
+
+Once a song was sent, its file keeps its name, so rekordbox still finds it.
 
 ## Matching
 

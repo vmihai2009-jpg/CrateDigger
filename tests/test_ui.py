@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
@@ -10,15 +11,58 @@ QtWidgets = pytest.importorskip("PySide6.QtWidgets", exc_type=ImportError)
 from PySide6 import QtCore, QtTest  # noqa: E402
 from PySide6.QtCore import Qt  # noqa: E402
 
+from cratedigger.core import playback, previews  # noqa: E402
 from cratedigger.core.bridge import NicotineBridge  # noqa: E402
 from cratedigger.core.config import Settings  # noqa: E402
 from cratedigger.core.db import Database  # noqa: E402
 from cratedigger.core.service import Service  # noqa: E402
 
 
+class FakeEngine:
+    """Remembers what was asked of it."""
+    def __init__(self):
+        self.volume, self.duration, self.position, self.path, self.playing, self.ended = 1.0, 0.0, 0.0, "", False, False
+        self.log = []
+
+    def prepare(self, progress=None):
+        pass
+
+    def play(self, path, start=0.0, duration=None):
+        self.path, self.position, self.duration, self.playing = str(path), start, 300.0, True
+        self.log.append((os.path.basename(path), round(start)))
+
+    def seek(self, s):
+        self.position = s
+        self.log.append(("seek", round(s)))
+
+    def pause(self):
+        self.playing = False
+
+    stop = pause
+
+    def resume(self):
+        self.playing = True
+
+    def tick(self):
+        pass
+
+
 @pytest.fixture(scope="session")
 def app():
     return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+def until(app, ok):
+    for _ in range(600):
+        if ok():
+            return
+        app.processEvents()
+        QtCore.QThread.msleep(5)
+    raise AssertionError("waited too long")
+
+
+def col(page, key):
+    return [c.key for c in page.model.cols].index(key)
 
 
 @pytest.fixture
@@ -28,6 +72,9 @@ def win(app, tmp_path, monkeypatch):
     monkeypatch.setattr(config, "INBOX_DIR", tmp_path / "inbox")
     monkeypatch.setattr(config, "APP_DIR", tmp_path)
     monkeypatch.setattr(security, "signatures_updated_today", lambda: True)
+    monkeypatch.setattr(playback, "Engine", FakeEngine)
+    monkeypatch.setattr(playback, "duration_of", lambda p: 300.0)
+    monkeypatch.setattr(playback, "waveform", lambda p, keep=True: np.ones((2, playback.BARS), np.float32))
     svc = Service(Database(tmp_path / "u.sqlite3"),
                   Settings(library_root=str(tmp_path / "lib"), watch_folders=[], check_updates=False),
                   NicotineBridge(tmp_path / "bridge", tmp_path / "np"))
@@ -52,7 +99,7 @@ def win(app, tmp_path, monkeypatch):
 def test_actions_use_only_the_rows_on_screen(win, monkeypatch):
     page = win.playlist
     win.goto("playlist")
-    page.playlist_box.setCurrentIndex(1)
+    page.show_playlist(1)
     page.text.setText("Song 1")   # 1 and 10..19
     asked = []
     monkeypatch.setattr(win.svc, "download_plan", lambda tids: (asked.append(tids), ([], {}))[1])
@@ -77,8 +124,9 @@ def test_refresh_keeps_selection_and_sorting(win, app):
 @pytest.fixture
 def files(win, app, tmp_path, monkeypatch):
     """Tracks 1 to 4 are downloaded: 1 and 2 pass the check, 3 has warnings, 4 is infected."""
-    from cratedigger.core import security
+    from cratedigger.core import security, service
     from cratedigger.core.security import ScanResult
+    monkeypatch.setattr(service, "scan_ahead", lambda paths: None)      # the real scanner takes seconds, where there is one
     clean = ScanResult("clean", [], [], "test")
     monkeypatch.setattr(security, "scan_file", lambda p, **k: clean)
     svc = win.svc
@@ -154,74 +202,101 @@ def test_review_approve_every(win, files, monkeypatch):
     page, svc = win.review, win.svc
     batches = []
     monkeypatch.setattr(service, "scan_ahead", batches.append)
-    assert page.b_every.text() == "Approve all 4"
+    assert page.b_every.text() == "Approve all 3" and page.blocked.text() == "1 can't be added"
     page.b_every.click()
     files()
-    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 3 and "infected" in page.result.text()
-    assert len(batches) == 1 and len(batches[0]) == 4
+    assert svc.db.scalar("SELECT COUNT(*) FROM library") == 3
+    assert len(batches) == 1 and len(batches[0]) == 3
     page.undo()
     assert svc.db.scalar("SELECT COUNT(*) FROM library") == 0 and page.tproxy.rowCount() == 4
 
 
 def test_review_listening_goes_on(win, files, app, monkeypatch):
-    import subprocess
-    from cratedigger.ui import review
-    page, cuts, players = win.review, [], []
-
-    def until(ok):
-        for _ in range(400):
-            if ok():
-                return
-            app.processEvents()
-            QtCore.QThread.msleep(5)
-        raise AssertionError("waited too long")
-
-    def cut(path, start, out):
-        cuts.append((os.path.basename(path), round(start)))
-        open(out, "w").close()
-        return out
-    real = subprocess.Popen
-    monkeypatch.setattr(review, "cut_clip", cut)
-
-    def popen(args, **k):
-        if not str(args[0]).endswith("afplay"):
-            return real(args, **k)
-        players.append(real(["sleep", "30"]))
-        return players[-1]
-    monkeypatch.setattr(review.subprocess, "Popen", popen)
+    page, p = win.review, win.player
+    log = p.engine.log
     _press(win, Qt.Key_Space)
-    until(lambda: len(players) == 1)
-    assert cuts == [("s1.flac", 100)] and page.b_play.text() == "■ Stop"
+    until(app, lambda: log)
+    assert log == [("s1.flac", 100)] and page.b_play.text() == "Pause"   # a third into the song
     _press(win, Qt.Key_Right)
-    until(lambda: len(players) == 2)
-    assert cuts[-1] == ("s1.flac", 130) and players[0].poll() is not None
+    assert log[-1] == ("seek", 130)
     _press(win, Qt.Key_A)                      # approve: the next song starts
-    until(lambda: len(players) == 3)
-    assert cuts[-1] == ("s2.flac", 100) and players[1].poll() is not None
+    assert log[-1] == ("s2.flac", 100)
     _press(win, Qt.Key_R)
-    until(lambda: len(players) == 4)
-    assert cuts[-1] == ("s3.flac", 100)
-    _press(win, Qt.Key_Space)                  # stop, and approving now stays silent
-    assert players[3].poll() is not None and page.b_play.text() == "▶ Play"
+    assert log[-1] == ("s3.flac", 100)
+    win.goto("library")                        # leaving the page does not stop it
+    assert p.engine.playing
+    win.goto("review")
+    _press(win, Qt.Key_Space)                  # pause, and approving now stays silent
+    assert not p.engine.playing and page.b_play.text() == "Play"
+    n = len(log)
     _press(win, Qt.Key_A)
     files()
-    assert len(players) == 4
+    assert len(log) == n
+    _press(win, Qt.Key_Space)                  # the infected one is never played
+    assert len(log) == n and p.problem and "virus" in p.message
+
+
+def test_next_in_the_player_moves_the_review_list(win, files, app):
+    page, p = win.review, win.player
     _press(win, Qt.Key_Space)
-    until(lambda: len(players) == 5)
-    players[4].terminate()                     # the clip ends by itself
-    until(lambda: page.b_play.text() == "▶ Play")
-    assert not os.listdir(page._clips.name)
+    until(app, lambda: p.engine.log)
+    win.player_bar.b_next.click()
+    assert p.engine.log[-1] == ("s2.flac", 100) and page.track_id == 2
+    page.tview.selectRow(0)                    # looking at another song does not jump back
+    p.play_pause()
+    assert page.track_id == 1
 
 
-def test_cut_clip(tmp_path):
-    import subprocess
-    from cratedigger.ui.review import cut_clip
-    song = tmp_path / "s.flac"
-    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=9", str(song)], check=True)
-    out = cut_clip(str(song), 3, str(tmp_path / "c.wav"))
-    assert abs(os.path.getsize(out) / (44100 * 4) - 6) < 0.1
-    with pytest.raises(RuntimeError):
-        cut_clip(str(tmp_path / "none.flac"), 0, str(tmp_path / "d.wav"))
+def test_play_from_a_list(win, app, tmp_path, monkeypatch):
+    """The play column: the file if there is one, else the official preview, and only one thing at a time."""
+    page, p, svc = win.playlist, win.player, win.svc
+    win.goto("playlist")
+    clip = tmp_path / "clip.mp3"
+    clip.write_bytes(b"x")
+    asked = []
+    monkeypatch.setattr(previews, "find", lambda t: (asked.append(t["title"]),
+                        previews.Preview("u", "Deezer", "", "") if t["title"] != "Song 2" else None)[1])
+    monkeypatch.setattr(previews, "download", lambda *a: clip)
+    mine = tmp_path / "mine.flac"
+    mine.write_bytes(b"x")
+    svc.db.exec("INSERT INTO library(track_id, library_path, artist, title) VALUES (1,?,'A','B')", (str(mine),))
+
+    def click(row):
+        page.view.clicked.emit(page.proxy.index(row, 0))
+    click(0)
+    until(app, lambda: p.source)
+    assert p.engine.log == [("mine.flac", 0)] and not asked and "Your file" in win.player_bar.kind.full_text()
+    win.player_bar.b_other.click()             # compare with the official one
+    until(app, lambda: p.source == "preview")
+    assert "30-second preview from Deezer" in win.player_bar.kind.full_text()
+    win.player_bar.b_other.click()
+    assert p.source == "file"
+    win.player_bar.b_next.click()
+    until(app, lambda: p.source == "preview")
+    assert p.song["title"] == "Song 1" and win.player_bar.title.full_text() == "Song 1"
+    click(1)
+    assert not p.engine.playing
+    click(1)
+    assert p.engine.playing and asked == ["Song 0", "Song 1"]
+    click(2)
+    until(app, lambda: p.problem)
+    assert "No official preview" in p.message and win.player_bar.b_other.text() == "Look it up online"
+    svc.settings.online_previews = False
+    click(3)
+    assert "switched off" in p.message and "Song 3" not in asked
+
+
+def test_space_plays_but_not_while_typing(win, app):
+    page = win.playlist
+    win.goto("playlist")
+    win.activateWindow()
+    page.text.setFocus()
+    QtTest.QTest.keyClicks(page.text, "Song 1")
+    assert page.text.text() == "Song 1" and win.player.song is None
+    page.view.selectRow(0)
+    page.view.setFocus()
+    QtTest.QTest.keyClick(page.view, Qt.Key_Space)
+    assert win.player.song["title"] == "Song 1"
 
 
 def test_review_keys(win, files, app):
@@ -240,7 +315,7 @@ def test_review_updates_while_open(win, files):
     win.tick()
     win.tick()
     assert win.review.tproxy.rowCount() == 3 and win.review.track_id == 2
-    assert "(3)" in win.nav.item(2).text()
+    assert "(3)" in win.nav.item(1).text()
 
 
 def test_blank_library_folder_is_refused(win, monkeypatch):
@@ -266,7 +341,7 @@ def test_downloads_page(win, monkeypatch):
     page.b_cancel.click()
     assert page.count.text().startswith("1 running · 1 stopped")
     win._show_counts()
-    assert "(1)" in win.nav.item(1).text() and "1 downloading" in win.dl_lbl.text()
+    assert "(1)" in win.nav.item(0).text() and "1 download stopped" in win.dl_lbl.text()
 
 
 def test_library_edits_and_rekordbox(win, files, app, tmp_path, monkeypatch):
@@ -281,11 +356,11 @@ def test_library_edits_and_rekordbox(win, files, app, tmp_path, monkeypatch):
     path = lambda: svc.db.scalar("SELECT library_path FROM library WHERE track_id=1")  # noqa: E731
     monkeypatch.setattr("cratedigger.core.library.write_tags", lambda *a: None)
 
-    def edit(col, value):
-        page.proxy.setData(page.proxy.index([r["track_id"] for r in library_view_rows(page)].index(1), col), value)
+    def edit(c, value):
+        page.proxy.setData(page.proxy.index([r["track_id"] for r in library_view_rows(page)].index(1), c), value)
         app.processEvents()
         app.processEvents()
-    edit(3, "Fixed")
+    edit(col(page, "title"), "Fixed")
     assert Path(path()).parts[-3::2] == ("Friday", "Artist 0 - Fixed.flac") and not asked
     old = tmp_path / "lib" / "House" / "Artist 0 - Fixed.flac"  # as filed by 0.5.1
     old.parent.mkdir()
@@ -293,10 +368,10 @@ def test_library_edits_and_rekordbox(win, files, app, tmp_path, monkeypatch):
     svc.db.exec("UPDATE library SET library_path=? WHERE track_id=1", (str(old),))
     page.refresh()
     assert not page.sort.isHidden()
-    edit(1, "Afro")
+    edit(col(page, "genre_folder"), "Afro")
     assert path().endswith("Afro/Artist 0 - Fixed.flac") and asked == ["New genre"]
     svc.export_rekordbox()
-    edit(1, "House")
+    edit(col(page, "genre_folder"), "House")
     assert asked == ["New genre", "Rekordbox uses these files"] and "House" in path()
     for _ in range(5):
         win.tick()
@@ -326,12 +401,15 @@ def test_main_button_follows_the_work(win, monkeypatch):
     now("UPDATE tracks SET status='missing' WHERE status='searching'")
     now("UPDATE tracks SET status='downloaded' WHERE status='review'")
     now("UPDATE tracks SET status='in_library' WHERE status='downloaded'")
+    page.show_needs_you()
+    now()
+    page.clear_filter()
     now("UPDATE tracks SET status='in_library'")
-    assert seen == ["Search for 32 new songs", "Searching, 32 to go…", "Download 8…", "Review 8", "Search again for 32",
-                    "Send to Rekordbox"]
+    assert seen == ["Find 32 new songs", "Searching, 32 to go…", "Download 8…", "Review 8", "Send to rekordbox…",
+                    "Search again for 32", "Send to rekordbox…"]
     svc.db.exec("UPDATE tracks SET status='new'")
     page.refresh()
-    assert page.main.text() == "Get this playlist" and "40 not searched" in page.summary.text()
+    assert page.main.text() == "Find these songs" and "40 not searched" in page.steps["find"].state.full_text()
     win.goto("review:choose")
     assert win.stack.currentWidget() is win.review and win.review._scope == "choose"
 
@@ -342,7 +420,7 @@ def test_failed_download_is_visible(win):
     page.refresh()
     from cratedigger.ui.playlist import plain_status
     assert plain_status(page.model.rows[0]) == "Download failed"
-    assert page.model.data(page.model.index(0, 1), Qt.ToolTipRole) == "This person no longer shares the file"
+    assert page.model.data(page.model.index(0, col(page, "status")), Qt.ToolTipRole) == "This person no longer shares the file"
 
 
 def test_permission_starts_empty(win):
@@ -359,14 +437,15 @@ def test_import_again_updates_the_playlist(win, tmp_path, monkeypatch):
     csv = tmp_path / "Sunday.csv"
     csv.write_text("Track Name,Artist Name(s),Genres\nOne,A,house\n")
     win.playlist.import_files([str(csv)])
-    assert win.playlist.playlist_box.currentText() == "Sunday (1)"
+    assert (win.playlist.title.full_text(), win.sidebar.lists.currentItem().text()) == ("Sunday", "Sunday")
+    assert win.playlist.model.rowCount() == 1
     csv.write_text("Track Name,Artist Name(s),Genres\nOne,A,house\nTwo,B,techno\n")
     said = []
     monkeypatch.setattr(QtWidgets.QMessageBox, "exec", lambda self: 0)
     monkeypatch.setattr(QtWidgets.QMessageBox, "clickedButton", lambda self: self.buttons()[0])
     monkeypatch.setattr(QtWidgets.QMessageBox, "information", lambda *a: said.append(a[2]))
     win.playlist.import_files([str(csv)])
-    assert win.playlist.playlist_box.currentText() == "Sunday (2)" and "1 new songs, 1 you had" in said[0]
+    assert win.playlist.model.rowCount() == 2 and "1 new songs, 1 you had" in said[0]
     monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a: QtWidgets.QMessageBox.Yes)
     win.playlist.delete_playlist()
     assert win.svc.playlist_named("Sunday") is None
@@ -429,6 +508,7 @@ def test_window_layout_is_remembered(win):
     again.timer.stop()
     again.inbox_timer.stop()
     assert again.library.view.columnWidth(2) == 333
+    assert again.library.view.isColumnHidden(col(again.library, "codec"))
     again.close()
     again.deleteLater()
 
@@ -473,3 +553,211 @@ def test_download_button_always_leads_somewhere(win):
     page.b_dl.click()
     assert win.stack.currentWidget() is win.downloads
     assert [r["track_id"] for r in win.downloads._rows()] == [1]
+
+
+def test_needs_you_shows_only_stuck_songs(win):
+    page = win.playlist
+    win.svc.db.exec("UPDATE tracks SET status='missing' WHERE id IN (20, 21)")
+    win.goto("playlist")
+    page.steps["you"].click()
+    assert page.proxy.rowCount() == 2 and page.main.text() == "Search again for 2"
+    page.b_clear.click()
+    assert page.proxy.rowCount() == 40
+
+
+@pytest.fixture
+def send(win, app, tmp_path, monkeypatch):
+    """The send window on a made-up rekordbox: song 1 is there already, 2 is new, 3 was deleted there."""
+    from cratedigger.core import rekordbox_direct as rd
+    svc, state = win.svc, {"open": False, "sent": [], "answer": None}
+    for i in (1, 2, 3):
+        f = tmp_path / f"L{i}.mp3"
+        f.write_bytes(b"x")
+        svc.db.exec("INSERT INTO library(track_id, library_path, artist, title) VALUES (?,?,?,?)", (i, str(f), "A", f"T{i}"))
+    snap = rd.Snapshot([rd.Target("7", "friday", "Gigs"), rd.Target("8", "Other", "")],
+                       {rd.path_key(tmp_path / "L1.mp3"): "c1"}, {}, {rd.path_key(tmp_path / "L3.mp3")}, {"7": {"c1"}})
+
+    def fake_send(db, requests, **kw):
+        state["sent"].append((requests, kw["expected"]))
+        if isinstance(state["answer"], Exception):
+            answer, state["answer"] = state["answer"], None
+            raise answer
+        return {"playlists": [{"name": "friday", "added": 1, "already": 1}], "songs": 1, "new_songs": 1,
+                "left_out": ["A - T3: deleted"], "notes": [], "backup": "b"}
+    for name, fn in {"ready": lambda: True, "prepare": lambda *a: None, "read": lambda *a: snap, "send": fake_send,
+                     "last_send": lambda *a: None, "unfinished": lambda *a: None, "is_open": lambda: state["open"],
+                     "undo": lambda db, b: state["sent"].append(("undo", b))}.items():
+        monkeypatch.setattr(rd, name, fn)
+    from cratedigger.ui.send import SendDialog
+    d = SendDialog(svc, 1, win)
+    until(app, lambda: d.pages.currentIndex() == 1)
+    state["dialog"], state["rd"] = d, rd
+    yield state
+    d.timer.stop()
+    d.deleteLater()
+
+
+def test_send_window(send, app):
+    d = send["dialog"]
+    row = d.rows[0]
+    assert row.target.currentText() == "Gigs / friday"      # the same name, whatever the capitals
+    assert "1 to add" in row.info.text() and "1 already there" in row.info.text() and "deleted" in row.info.text()
+    assert d.b_send.text() == "Send 1 song"
+    row.target.setCurrentIndex(0)                           # a new playlist gets both
+    assert d.b_send.text() == "Send 2 songs"
+    row.tick.setChecked(False)
+    assert not d.b_send.isEnabled()
+    row.tick.setChecked(True)
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 3)
+    assert send["sent"] == [([(1, None)], [2])] and "1 song sent" in d.head.text() and "T3" in d.text.text()
+    d.b_undo.click()
+    until(app, lambda: d.head.text() == "Taken back")
+    assert send["sent"][-1] == ("undo", "b")
+
+
+def test_send_waits_for_rekordbox_to_close(send, app):
+    d, rd = send["dialog"], send["rd"]
+    d.timer.setInterval(10)
+    send["open"], send["answer"] = True, rd.RekordboxOpen("Rekordbox is open.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 2)
+    d._stop_waiting()                                       # Cancel: nothing is sent later
+    send["open"] = False
+    until(app, lambda: d.pages.currentIndex() == 1)
+    for _ in range(10):
+        app.processEvents()
+        QtCore.QThread.msleep(5)
+    assert len(send["sent"]) == 1
+    send["open"], send["answer"] = True, rd.RekordboxOpen("Rekordbox is open.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 2)
+    send["open"] = False
+    until(app, lambda: d.pages.currentIndex() == 3)
+    assert len(send["sent"]) == 3
+
+
+def test_send_shows_the_numbers_again_when_they_changed(send, app):
+    d, rd = send["dialog"], send["rd"]
+    send["answer"] = rd.Changed("Please check the numbers again.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 1 and not d.note.isHidden())
+    assert "check the numbers" in d.note.text()
+    send["answer"] = rd.Unsupported("Unknown version.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 3)
+    assert not d.b_xml2.isHidden() and d.b_undo.isHidden()
+
+
+def test_send_keeps_a_chosen_new_playlist(send, app):
+    d, rd = send["dialog"], send["rd"]
+    d.rows[0].target.setCurrentIndex(0)
+    send["open"], send["answer"] = True, rd.RekordboxOpen("Rekordbox is open.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 2)
+    d._stop_waiting()
+    until(app, lambda: d.pages.currentIndex() == 1)
+    assert d.rows[0].target.currentIndex() == 0
+
+
+def test_send_names_the_app_that_is_in_the_way(send, app):
+    d, rd = send["dialog"], send["rd"]
+    send["answer"] = rd.RekordboxOpen("Another app is still using the rekordbox library: Backup.")
+    d.b_send.click()
+    until(app, lambda: d.pages.currentIndex() == 3)
+    assert "Backup" in d.text.text() and not d.b_again.isHidden() and not d.timer.isActive()
+    n = len(send["sent"])
+    d.b_again.click()
+    until(app, lambda: len(send["sent"]) > n)       # the same send once more
+
+
+def test_what_is_in_rekordbox_already_counts_as_sent(send, app, win):
+    win.svc.db.exec("DELETE FROM library WHERE track_id IN (2,3)")
+    win.svc.db.exec("UPDATE tracks SET status='in_library' WHERE id=1")
+    d = send["dialog"]
+    d.start()
+    until(app, lambda: d.pages.currentIndex() == 1)
+    assert d.b_send.isEnabled() and d.b_send.text() == "All there already, done"
+    d.rows[0].picked = True                         # only looked at another one, then Cancel: nothing is remembered
+    d.reject()
+    win.playlist.show_playlist(1)
+    assert win.playlist.steps["send"].state.text() == "1 to send"
+    d.b_send.click()
+    win.playlist.show_playlist(1)
+    assert win.playlist.steps["send"].state.text() == "All 1 sent"
+
+
+def test_review_from_a_playlist_stays_in_it(win, files):
+    pid = win.svc.db.exec("INSERT INTO playlists(name) VALUES ('Other')")
+    win.svc.db.exec("UPDATE playlist_tracks SET playlist_id=? WHERE track_id=2", (pid,))
+    win.goto("playlist")
+    win.playlist.show_playlist(pid)
+    win.playlist.steps["review"].click()
+    assert [r["id"] for r in win.review.tmodel.rows] == [2] and "Other" in win.review.only.full_text()
+    win.review.b_everywhere.click()
+    assert len(win.review.tmodel.rows) == 4
+    win.playlist.steps["review"].click()
+    win.goto("review")                              # from the side: everything
+    assert len(win.review.tmodel.rows) == 4
+
+
+def test_one_set_up_for_several_plays(win, app, monkeypatch):
+    import time
+    from cratedigger.ui.player import song
+    p, runs = win.player, []
+    p._ready = False
+    monkeypatch.setattr(p.engine, "prepare", lambda progress=None: (time.sleep(.1), runs.append(1)))
+    found = []
+    monkeypatch.setattr(p, "_find", lambda *a: found.append(p.song["title"]))
+    for t in "abc":
+        p.play(song(None, "A", t))
+    until(app, lambda: found)
+    assert len(runs) == 1 and found == ["c"]
+
+
+def test_track_rows_agree_with_the_copies(win):
+    from cratedigger.ui.playlist import track_rows
+    db = win.svc.db
+    db.exec("DELETE FROM candidates")
+    for tid, state, score, flags in ((1, "new", 90, "[]"), (1, "rejected", 99, "[]"), (2, "new", 90, '["private file"]'),
+                                     (3, "selected", 60, "[]"), (4, "abandoned", 90, "[]")):
+        db.exec("INSERT INTO candidates(track_id,source,username,path,ext,score,quality_tier,flags,state,dl_status) VALUES "
+                "(?,'soulseek','u',?,'mp3',?,2,?,?,'Gone')", (tid, state, score, flags, state))
+    for pid in (None, 1):
+        r = {r["id"]: r for r in track_rows(db, 70, pid)}
+        assert [r[i]["ready"] for i in range(1, 6)] == [1, 0, 1, 0, 0]
+        assert [r[i]["best_score"] for i in range(1, 6)] == [90, 90, 60, 90, None]
+        assert [r[i]["n_results"] for i in range(1, 6)] == [2, 1, 1, 1, 0]
+        assert r[4]["dl_error"] == "Gone" and r[1]["dl_error"] is None
+
+
+def test_lists_need_no_sideways_scrolling(win, files, app):
+    win.show()
+    for size in ((1060, 640), (1360, 860)):
+        win.resize(*size)
+        for page, view in ((win.playlist, win.playlist.view), (win.review, win.review.tview)):
+            if page is win.review and size[0] == 1060:
+                continue                            # there the artist, also on the card, is off the edge
+            win.goto("playlist" if page is win.playlist else "review")
+            for _ in range(20):
+                app.processEvents()
+                QtCore.QThread.msleep(5)
+            assert view.horizontalScrollBar().maximum() == 0
+
+
+def test_library_that_cannot_be_put_back_can_be_left(send, app, monkeypatch):
+    d, rd, left = send["dialog"], send["rd"], []
+
+    def recover(*a):
+        raise rd.Unsupported("unknown version")
+    monkeypatch.setattr(rd, "unfinished", lambda *a: None if left else "backup")
+    monkeypatch.setattr(rd, "recover", recover)
+    monkeypatch.setattr(rd, "keep", left.append)
+    monkeypatch.setattr(QtWidgets.QMessageBox, "question", lambda *a: QtWidgets.QMessageBox.Yes)
+    d.start()
+    assert not d.b_fix.isHidden() and d.b_leave.isHidden()
+    d.b_fix.click()
+    until(app, lambda: not d.b_leave.isHidden())
+    d.b_leave.click()
+    until(app, lambda: d.pages.currentIndex() == 1)
+    assert left == ["backup"]
