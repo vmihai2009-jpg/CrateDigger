@@ -676,8 +676,12 @@ def test_what_is_in_rekordbox_already_counts_as_sent(send, app, win):
     d = send["dialog"]
     d.start()
     until(app, lambda: d.pages.currentIndex() == 1)
-    assert not d.b_send.isEnabled() and d.b_send.text() == "All in rekordbox already"
+    assert d.b_send.isEnabled() and d.b_send.text() == "All there already, done"
+    d.rows[0].picked = True                         # only looked at another one, then Cancel: nothing is remembered
     d.reject()
+    win.playlist.show_playlist(1)
+    assert win.playlist.steps["send"].state.text() == "1 to send"
+    d.b_send.click()
     win.playlist.show_playlist(1)
     assert win.playlist.steps["send"].state.text() == "All 1 sent"
 

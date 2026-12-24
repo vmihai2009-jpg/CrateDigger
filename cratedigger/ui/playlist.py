@@ -54,7 +54,7 @@ def track_rows(db, min_score, playlist_id=None):
 
 
 # A track's situation in plain words, in the order things happen
-STATUS_LABELS = {"new": "Not searched", "searching": "Searching", "ready": "Ready to download", "choose": "Choose a copy",
+STATUS_LABELS = {"new": "Not searched", "searching": "Searching", "ready": "Ready", "choose": "Choose a copy",
                  "missing": "Not found", "downloading": "Downloading", "dl_failed": "Download failed",
                  "to_review": "To review", "in_library": "In library"}
 STATUS_COLORS = {"new": theme.MUTED, "searching": theme.INFO, "ready": theme.READY, "choose": theme.WARN,

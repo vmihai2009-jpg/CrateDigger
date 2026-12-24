@@ -307,8 +307,8 @@ class SendDialog(QDialog):
             plans = [r.plan for r in self.rows if r.plan]
         n = sum(p.adds(self.use_similar.isChecked()) for p in plans)
         there = plans and all(p.count("there") for p in plans)
-        self.b_send.setText(f"Send {songs(n)}" if n else "All in rekordbox already" if there else "Nothing to send")
-        self.b_send.setEnabled(n > 0)
+        self.b_send.setText(f"Send {songs(n)}" if n else "All there already, done" if there else "Nothing to send")
+        self.b_send.setEnabled(n > 0 or bool(there))
 
     # ------------------------------------------------------------ sending
     def send(self) -> None:
@@ -317,6 +317,9 @@ class SendDialog(QDialog):
             similar = self.use_similar.isChecked()
             self._work("Sending to rekordbox…", rd.send, self.svc.db, [(r.pid, r.target.currentData()) for r in rows],
                        use_similar=similar, expected=[r.plan.adds(similar) for r in rows], done=self._sent, writing=True)
+        else:
+            self._note_there(self.rows)
+            self.accept()
 
     def _sent(self, res: dict) -> None:
         self.sent, self.backup = True, res["backup"]
@@ -390,10 +393,14 @@ class SendDialog(QDialog):
         if not self._writing:           # a send that runs is finished first
             self.timer.stop()
             self._after_quit = None
-            for r in self.rows:         # what is all there already needs no sending any more
-                if r.plan and rd.note_there(self.svc.db, r.plan):
-                    self.sent = True
+            self._note_there([r for r in self.rows if not r.picked])    # another target may only have been looked at
             super().reject()
+
+    def _note_there(self, rows: list[_Row]) -> None:
+        """What is all in rekordbox already needs no sending any more."""
+        for r in rows:
+            if r.plan and rd.note_there(self.svc.db, r.plan):
+                self.sent = True
 
 
 def open_send(parent, svc, playlist_id: int | None = None) -> bool:
