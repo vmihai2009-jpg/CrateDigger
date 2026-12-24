@@ -13,6 +13,7 @@ The library is reached through pyrekordbox, which is fetched the first time it i
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import json
 import logging
 import os
@@ -157,35 +158,36 @@ def is_open() -> bool:
 
 
 def _check_free(folder: Path) -> None:
-    """rekordbox must be closed, and nothing else may have its library open. Its helpers get a moment to let go."""
+    """rekordbox and its helpers must have closed the library; they get a moment to let go. Other programs may keep it
+    open: they share it by the rules of the database, see _put_in."""
     until = time.monotonic() + LET_GO_S
     while True:
         if is_open():
             raise RekordboxOpen("Rekordbox is open.")
-        user = _used_by(folder)
+        user = next((n for n in _users(folder) if n.lower().startswith("rekordbox")), None)
         if user is None:
             return
         if time.monotonic() >= until:
-            raise RekordboxOpen(f"Another app is still using the rekordbox library: {user}.")
+            raise RekordboxOpen(f"A part of rekordbox still has the library open: {user}.")
         time.sleep(0.5)
 
 
-def _used_by(folder: Path) -> str | None:
-    """The name of another program that has the library open."""
+def _users(folder: Path) -> list[str]:
+    """The names of the other programs that have the library open."""
     try:
-        out = subprocess.run(["lsof", "-F", "pc", "--", str(folder / DB)], capture_output=True, text=True, timeout=20).stdout
+        out = subprocess.run(["lsof", "+c", "0", "-F", "pc", "--", str(folder / DB)], capture_output=True, text=True, timeout=20).stdout
     except FileNotFoundError:
-        return None
+        return []
     except (OSError, subprocess.TimeoutExpired):
         log.exception("cannot tell who uses the rekordbox library")
         raise RekordboxError("CrateDigger could not check whether another app is using the rekordbox library.")
-    pid = 0
+    pid, names = 0, []
     for line in out.splitlines():
         if line[:1] == "p":
             pid = int(line[1:])
         elif line[:1] == "c" and pid != os.getpid():
-            return line[1:]
-    return None
+            names.append(line[1:])
+    return names
 
 
 def prepare(progress=None) -> None:
@@ -330,17 +332,22 @@ def send(db: Database, requests: list[tuple[int, str | None]], *, use_similar: b
     Returns {"playlists": [{name, added, already}], "songs": placed, "new_songs": added to the collection,
     "left_out": [text], "notes": [text], "backup": path}."""
     prepare()
+    from sqlalchemy import text
     with _lock:
         folder = folder or library_folder()
         backups = backups or config.APP_DIR / "rekordbox-backups"
         if unfinished(backups):
             raise Unfinished("The last send was cut off halfway, so the library has to be put back first.")
         _check_free(folder)
+        shared = bool(_users(folder))
         backup = _back_up(folder, backups)
         writing = False
         try:
             with _opened(folder) as rb:
                 try:
+                    rb.session.execute(text("BEGIN IMMEDIATE"))     # from here on nobody else can write
+                    if shared and _digest(rb) != _digest_of(backup):
+                        raise Changed("Another app changed the rekordbox library just now. Please check the numbers again.")
                     result, sent, targets = _add(db, rb, requests, use_similar, expected)
                     undo_info = _undo_info(db, sent)
                     if is_open():
@@ -352,8 +359,9 @@ def send(db: Database, requests: list[tuple[int, str | None]], *, use_similar: b
                     rb.rollback()
                     raise
                 rb.commit(autoinc=False)
-            _verify(folder, targets)
-            _write(backup / AFTER, {"folder": str(folder), "files": _fingerprint(folder), "count": count, **undo_info})
+            digest = _verify(folder, targets)
+            _write(backup / AFTER, {"folder": str(folder), "files": _fingerprint(folder), "count": count,
+                                    "digest": digest, **undo_info})
             (backup / STARTED).unlink()
         except Exception as e:
             if not writing:
@@ -487,7 +495,8 @@ def _new_song(db: Database, rb, item: Item) -> str:
     return str(c.ID)
 
 
-def _verify(folder: Path, targets: dict[str, tuple]) -> None:
+def _verify(folder: Path, targets: dict[str, tuple]) -> str:
+    """Returns the digest of the library as it is now."""
     from sqlalchemy import text
     with _opened(folder) as rb:
         said = rb.session.execute(text("PRAGMA quick_check")).scalar()
@@ -497,6 +506,28 @@ def _verify(folder: Path, targets: dict[str, tuple]) -> None:
         for tid, (n, in_xml) in targets.items():
             if len(s.members.get(tid, ())) != n or (in_xml and rb.playlist_xml.get(tid) is None):
                 raise RuntimeError("a playlist did not arrive completely")
+        return _digest(rb)
+
+
+def _digest(rb) -> str:
+    """The same for two libraries with the same contents, whatever their files look like."""
+    from sqlalchemy import text
+    h = hashlib.sha256()
+    for name, sql in rb.session.execute(text("SELECT name, sql FROM sqlite_master WHERE type='table' ORDER BY name")).all():
+        h.update(f"{name}|{sql}".encode())
+        for row in rb.session.execute(text(f'SELECT * FROM "{name}" ORDER BY rowid')):
+            h.update(repr(tuple(row)).encode())
+    return h.hexdigest()
+
+
+def _digest_of(folder: Path) -> str:
+    """Of a copy that nobody uses: opening it here changes its files, not its contents."""
+    with tempfile.TemporaryDirectory(prefix="cratedigger-rb-") as tmp:
+        for name in FILES:
+            if (folder / name).exists():
+                shutil.copy2(folder / name, Path(tmp) / name)
+        with _opened(Path(tmp)) as rb:
+            return _digest(rb)
 
 
 # ------------------------------------------------------------------ backup and undo
@@ -507,6 +538,17 @@ def _fingerprint(folder: Path) -> dict:
         if p.exists() and p.stat().st_size:
             out[name] = [p.stat().st_size, p.stat().st_mtime_ns]
     return out
+
+
+def _unchanged(folder: Path, after: dict) -> bool:
+    """Whether the library is still as our send left it."""
+    now, then = _fingerprint(folder), after["files"]
+    if now == then:
+        return True
+    if "digest" not in after or now.get(LISTS) != then.get(LISTS):
+        return False
+    with _opened(folder) as rb:     # another program that closes the library tidies its files, without changing anything
+        return _digest(rb) == after["digest"]
 
 
 def _back_up(folder: Path, root: Path) -> Path:
@@ -555,9 +597,12 @@ def _change_count(folder: Path) -> int:
 def _restore(folder: Path, backup: Path) -> None:
     if not (backup / STARTED).exists():
         _mark(folder, backup, json.loads((backup / AFTER).read_text("utf-8"))["count"])
+    shared = bool(_users(folder))
+    if shared:
+        _put_in(folder, backup)
     parts = []
     try:
-        for name in FILES:  # copy everything first: a full disk must not leave half a library
+        for name in (LISTS,) if shared else FILES:  # copy everything first: a full disk must not leave half a library
             if (backup / name).exists():
                 tmp = folder / (name + ".cdpart")
                 parts.append((tmp, folder / name))
@@ -566,12 +611,32 @@ def _restore(folder: Path, backup: Path) -> None:
         for tmp, _ in parts:
             tmp.unlink(missing_ok=True)
         raise
-    for name in (DB + "-wal", DB + "-shm"):  # leftovers of the changed library must not be applied to the old one
+    # leftovers of the changed library must not be applied to the old one
+    for name in () if shared else (DB + "-wal", DB + "-shm"):
         (folder / name).unlink(missing_ok=True)
     for tmp, final in parts:
         os.replace(tmp, final)
     (backup / STARTED).unlink()
     log.info("Rekordbox library restored from %s", backup)
+
+
+def _put_in(folder: Path, backup: Path) -> None:
+    """Restore the contents of a library that another program has open, in one step. Changing its files under that
+    program could damage it."""
+    with tempfile.TemporaryDirectory(prefix="cratedigger-rb-") as tmp:
+        for name in FILES:
+            if (backup / name).exists():
+                shutil.copy2(backup / name, Path(tmp) / name)
+        with _opened(Path(tmp)) as old, _opened(folder) as now:
+            a, b = old.engine.raw_connection(), now.engine.raw_connection()
+            try:
+                a.driver_connection.backup(b.driver_connection)
+            finally:
+                a.close()
+                b.close()
+            now.session.rollback()      # look again
+            if _digest(old) != _digest(now):
+                raise OSError("another app changed the library at the same time")
 
 
 def _forget_old_backups(root: Path) -> None:
@@ -604,6 +669,8 @@ def recover(backup: Path | str, sure: bool = False) -> None:
         try:
             changed = _change_count(folder) > started["count"]
         except Exception as e:  # half a library: nobody can have used it
+            if _users(folder):
+                raise RekordboxError(f"Another app is busy with the rekordbox library. Quit it and try again. ({e})")
             log.info("the cut-off library cannot be read: %s", e)
             changed, sure = False, True
         if changed:
@@ -630,7 +697,7 @@ def undo(db: Database, backup: Path | str) -> None:
             raise RekordboxError("The backup of this send is no longer there.")
         folder = Path(after["folder"])
         _check_free(folder)
-        if _fingerprint(folder) != after["files"]:
+        if not _unchanged(folder, after):
             raise RekordboxError("Rekordbox has changed its library since, so going back would lose that. "
                                  "Remove the songs in rekordbox instead.")
         try:
@@ -653,8 +720,8 @@ def last_send(backups: Path | None = None) -> Path | None:
     for done in sorted(root.glob("*/" + AFTER), reverse=True)[:1]:
         try:
             after = json.loads(done.read_text("utf-8"))
-            if _fingerprint(Path(after["folder"])) == after["files"]:
+            if _unchanged(Path(after["folder"]), after):
                 return done.parent
-        except (OSError, ValueError):
+        except (OSError, ValueError, RekordboxError):
             log.exception("cannot read %s", done)
     return None

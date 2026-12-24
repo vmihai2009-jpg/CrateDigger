@@ -244,8 +244,8 @@ class SendDialog(QDialog):
                 if str(res) == "Rekordbox is open.":
                     self._wait_then(again)
                 else:
-                    self._message("The rekordbox library is in use", f"{res}\n\nQuit that app and try again. If it is a helper "
-                                  "of rekordbox itself, wait a moment, or restart the Mac if it stays. Nothing was changed.",
+                    self._message("The rekordbox library is in use", f"{res}\n\nWait a moment and try again. If it stays, restart "
+                                  "the Mac and send before you open rekordbox. Nothing was changed.",
                                   again=True)
                     self._retry = again
             elif isinstance(res, rd.Changed):

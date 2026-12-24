@@ -124,8 +124,9 @@ def test_refresh_keeps_selection_and_sorting(win, app):
 @pytest.fixture
 def files(win, app, tmp_path, monkeypatch):
     """Tracks 1 to 4 are downloaded: 1 and 2 pass the check, 3 has warnings, 4 is infected."""
-    from cratedigger.core import security
+    from cratedigger.core import security, service
     from cratedigger.core.security import ScanResult
+    monkeypatch.setattr(service, "scan_ahead", lambda paths: None)      # the real scanner takes seconds, where there is one
     clean = ScanResult("clean", [], [], "test")
     monkeypatch.setattr(security, "scan_file", lambda p, **k: clean)
     svc = win.svc

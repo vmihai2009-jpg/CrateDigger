@@ -69,7 +69,9 @@ class World:
 
 @pytest.fixture
 def w(tmp_path, monkeypatch):
+    from pyrekordbox.masterdb import database
     monkeypatch.setattr(rd, "is_open", lambda: False)
+    monkeypatch.setattr(database, "get_rekordbox_pid", lambda *a: 0)     # these are copies: a real one may be running
     return World(tmp_path)
 
 
@@ -403,14 +405,104 @@ def test_two_of_ours_are_one_song_there(w):
     assert w.send(expected=[1])["playlists"] == [{"name": "Friday", "added": 1, "already": 0}]
 
 
-def test_another_app_has_the_library_open(w):
+def test_a_part_of_rekordbox_has_the_library_open(w, monkeypatch):
     w.song("A")
-    other = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print(1, flush=True); "
-                              "time.sleep(60)", str(w.rb / "master.db")], stdout=subprocess.PIPE)
-    try:
-        other.stdout.readline()
-        with pytest.raises(rd.RekordboxOpen, match="Another app"):
-            w.send()
-    finally:
-        other.kill()
-        other.wait()
+    monkeypatch.setattr(rd, "LET_GO_S", 0)
+    monkeypatch.setattr(rd, "_users", lambda folder: ["Python", "rekordboxAgent"])
+    with pytest.raises(rd.RekordboxOpen, match="rekordboxAgent"):
+        w.send()
+
+
+HOLDER = """
+import sys
+sys.path.insert(0, sys.argv[2])
+from pathlib import Path
+from pyrekordbox.masterdb import MasterDatabase, database
+database.get_rekordbox_pid = lambda *a: 0
+rb = MasterDatabase(path=Path(sys.argv[1]) / "master.db", db_dir=sys.argv[1])
+for line in sys.stdin:
+    what = line.strip()
+    if what == "write":
+        rb.create_playlist("Theirs")
+        rb.commit()
+    rb.session.rollback()
+    names = sorted(p.Name for p in rb.get_playlist())
+    if what == "keep reading":
+        rb.session.connection().exec_driver_sql("BEGIN")
+        rb.session.connection().exec_driver_sql("SELECT COUNT(*) FROM djmdContent").all()
+    print("Friday" in names, "Theirs" in names, flush=True)
+"""
+
+
+@pytest.fixture
+def holder(w):
+    """Another program, such as DJ Setbox, that keeps the library open all the time."""
+    p = subprocess.Popen([sys.executable, "-c", HOLDER, str(w.rb), str(Path(rd.__file__).parents[2])], text=True,
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def ask(what="look"):
+        p.stdin.write(what + "\n")
+        p.stdin.flush()
+        return p.stdout.readline().split()
+    ask.process = p
+    ask()
+    yield ask
+    p.kill()
+    p.wait()
+
+
+@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+def test_send_and_undo_while_another_app_has_the_library_open(w, holder):
+    w.song("A")
+    assert rd._users(w.rb)
+    with rd._opened(w.rb) as rb:
+        before = rd._digest(rb)
+    res = w.send()
+    assert holder("keep reading") == ["True", "False"]
+    assert rd.last_send(w.backups) == Path(res["backup"])
+    rd.undo(w.db, res["backup"])
+    assert holder() == ["False", "False"]           # it sees the old library, in the same file
+    with rd._opened(w.rb) as rb:
+        assert rd._digest(rb) == before
+    holder("write")                                 # and can go on with it
+    w.send()
+    assert holder() == ["True", "True"]
+
+
+@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+def test_undo_after_the_other_app_closed_or_changed_the_library(w, holder):
+    w.song("A")
+    res = w.send()
+    holder.process.stdin.close()                    # it closes normally, which tidies the library's files
+    holder.process.wait()
+    assert rd.last_send(w.backups)
+    with rd._opened(w.rb) as rb:
+        rb.create_playlist("Mine")
+        rb.commit()
+    assert rd.last_send(w.backups) is None
+    with pytest.raises(rd.RekordboxError, match="changed its library"):
+        rd.undo(w.db, res["backup"])
+
+
+@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+def test_failed_send_is_put_back_while_another_app_has_it_open(w, holder, monkeypatch):
+    w.song("A")
+    monkeypatch.setattr(rd, "_verify", lambda *a: 1 / 0)
+    with pytest.raises(rd.RekordboxError, match="put back as it was"):
+        w.send()
+    assert holder() == ["False", "False"] and rd.unfinished(w.backups) is None
+
+
+@pytest.mark.skipif(not shutil.which("lsof"), reason="needs lsof")
+def test_other_app_changes_the_library_during_the_backup(w, holder, monkeypatch):
+    w.song("A")
+    real = rd._back_up
+
+    def back_up(*a):
+        dest = real(*a)
+        holder("write")
+        return dest
+    monkeypatch.setattr(rd, "_back_up", back_up)
+    with pytest.raises(rd.Changed, match="Another app"):
+        w.send()
+    assert holder() == ["False", "True"]

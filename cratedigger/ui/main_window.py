@@ -273,7 +273,8 @@ class MainWindow(QMainWindow):
         def text(color, name, msg):
             return (f"<span style='color:{color}'>●</span> "
                     f"<a style='color:{theme.MUTED}; text-decoration:none' href='#'>{name}{msg}</a>")
-        self.bridge_lbl.setText(text(*(lambda c, m: (c, "Nicotine+: ", m))(*bridge_summary(self.svc))))
+        color, msg = bridge_summary(self.svc)
+        self.bridge_lbl.setText(text(color, "" if "Nicotine+" in msg else "Nicotine+: ", msg))
         color, msg = av_summary()
         self.av_lbl.setText("" if color == theme.OK else text(color, "Virus scanner: ", msg))
         self.av_lbl.setVisible(color != theme.OK)
