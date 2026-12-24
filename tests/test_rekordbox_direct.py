@@ -5,6 +5,9 @@ The library is the test library from pyrekordbox's source package. Set REKORDBOX
 """
 import os
 import shutil
+import sqlite3
+import subprocess
+import sys
 import unicodedata
 from pathlib import Path
 
@@ -181,7 +184,7 @@ def test_a_failure_leaves_everything_as_it_was(w, monkeypatch, where):
         monkeypatch.setattr(aux_files.MasterPlaylistXml, "save", broken)
     else:
         monkeypatch.setattr(rd, "_verify", lambda *a: 1 / 0)
-    with pytest.raises(rd.RekordboxError, match="put back"):
+    with pytest.raises(rd.RekordboxError, match="put back|not changed"):
         w.send()
     monkeypatch.undo()
     assert digest(w.rb) == before and len(rd.read(w.rb).by_path) == count
@@ -251,3 +254,151 @@ def test_few_backups_are_kept(w):
         w.song(f"S{i}")
         w.send()
     assert len(list(w.backups.iterdir())) == rd.KEEP_BACKUPS
+
+
+# ------------------------------------------------------------------ when things go wrong at a bad moment
+CRASH = """
+import os, sys
+from pathlib import Path
+from cratedigger.core import rekordbox_direct as rd
+from cratedigger.core.db import Database
+from pyrekordbox.masterdb import aux_files
+rd.is_open = lambda: False
+aux_files.MasterPlaylistXml.save = lambda self, *a, **k: os._exit(9)
+t = Path(sys.argv[1])
+rd.send(Database(t / "c.sqlite3"), [(1, None)], folder=t / "rb", backups=t / "backups")
+"""
+
+
+def crash(tmp_path):
+    r = subprocess.run([sys.executable, "-c", CRASH, str(tmp_path)], capture_output=True, text=True,
+                       cwd=Path(__file__).parent.parent)
+    assert r.returncode == 9, r.stderr
+
+
+def test_cut_off_halfway_is_put_back(w, tmp_path):
+    w.song("A")
+    crash(tmp_path)
+    assert rd.read(w.rb).target_named("Friday")     # half a send
+    with pytest.raises(rd.Unfinished):
+        w.send()
+    rd.recover(rd.unfinished(w.backups))
+    assert rd.unfinished(w.backups) is None and rd.read(w.rb).target_named("Friday") is None
+    w.send()
+    assert w.contents("Friday")[0] == ["A"]
+
+
+def test_cut_off_but_rekordbox_used_since(w, tmp_path, monkeypatch):
+    w.song("A")
+    crash(tmp_path)
+    monkeypatch.setattr(rd, "SEND_TAKES_S", -60)
+    backup = rd.unfinished(w.backups)
+    with pytest.raises(rd.RekordboxError, match="as it is"):
+        rd.recover(backup)
+    assert rd.unfinished(w.backups) is None
+    tid = rd.read(w.rb).target_named("Friday").id
+    for n in range(rd.KEEP_BACKUPS + 1):
+        w.song(f"B{n}")
+        w.send((w.pid, tid))                         # and that playlist can still be sent to
+    assert (backup / "master.db").exists()           # never thrown away
+
+
+@pytest.mark.parametrize("what", ["disk full", "cannot check", "unreadable"])
+def test_library_that_cannot_be_put_back_now(w, monkeypatch, what):
+    w.song("A")
+    monkeypatch.setattr(rd, "_verify", lambda *a: 1 / 0)
+    if what == "disk full":
+        real = shutil.copy2
+
+        def copy(a, b):
+            if str(b).endswith(".cdpart"):
+                raise OSError(28, "No space left")
+            return real(a, b)
+        monkeypatch.setattr(rd.shutil, "copy2", copy)
+    elif what == "cannot check":
+        answers = iter([False, False])
+
+        def check():
+            for a in answers:
+                return a
+            raise rd.RekordboxError("could not check")
+        monkeypatch.setattr(rd, "is_open", check)
+    else:
+        def unreadable(*a):
+            raise rd.Unsupported("cannot be read")
+        monkeypatch.setattr(rd, "_verify", unreadable)
+        with pytest.raises(rd.RekordboxError, match="put back as it was"):
+            w.send()
+        monkeypatch.undo()
+        assert rd.read(w.rb).target_named("Friday") is None
+        return
+    with pytest.raises(rd.RekordboxError) as e:
+        w.send()
+    assert str(w.backups) in str(e.value)
+    monkeypatch.undo()
+    monkeypatch.setattr(rd, "is_open", lambda: False)
+    rd.recover(rd.unfinished(w.backups))
+    assert rd.read(w.rb).target_named("Friday") is None
+
+
+def test_our_own_list_fails_after_a_good_send(w, monkeypatch):
+    w.song("A")
+
+    def tx():
+        raise sqlite3.OperationalError("database is locked")
+    with monkeypatch.context() as m:
+        m.setattr(w.db, "tx", tx)
+        res = w.send()
+    assert w.contents("Friday")[0] == ["A"] and "could not note" in res["notes"][-1]
+    rd.undo(w.db, res["backup"])
+
+
+def test_undoing_a_second_send_keeps_the_first(w):
+    w.song("A")
+    first = w.send()
+    tid = w.contents("Friday")[1]
+    w.song("B")
+    second = w.send((w.pid, tid))
+    rd.undo(w.db, second["backup"])
+    assert w.contents("Friday")[0] == ["A"]
+    assert w.db.scalar("SELECT COUNT(*) FROM rekordbox_sent") == 1
+    assert w.db.scalar("SELECT rb_playlist_id FROM rekordbox_targets") == tid
+    rd.undo(w.db, first["backup"])
+    assert w.db.scalar("SELECT COUNT(*) FROM rekordbox_targets") == 0
+
+
+def test_deleted_artist_is_not_used_again(w):
+    with rd._opened(w.rb) as rb:
+        rb.add_artist("Mala").rb_local_deleted = 1
+        rb.commit()
+    w.song("A")
+    w.send()
+    with rd._opened(w.rb) as rb:
+        c = rb.get_content(Title="A").one()
+        assert c.Artist.rb_local_deleted == 0 and c.Artist.Name == "Mala"
+
+
+def test_two_of_ours_are_one_song_there(w):
+    f = w.music / "theirs.mp3"
+    f.write_bytes(b"z")
+    with rd._opened(w.rb) as rb:
+        rb.add_content(f, Title="Dup", ArtistID=rb.add_artist("Mala").ID, Length=200)
+        rb.commit()
+    w.song("Dup", name="1.mp3")
+    w.song("Dup", name="2.mp3")
+    p = rd.plan(w.db, rd.read(w.rb), w.pid, None)
+    assert (p.adds(True), p.adds(False)) == (1, 2)
+    assert w.send(expected=[1])["playlists"] == [{"name": "Friday", "added": 1, "already": 0}]
+
+
+def test_another_app_has_the_library_open(w):
+    w.song("A")
+    other = subprocess.Popen([sys.executable, "-c", "import sys, time; f = open(sys.argv[1]); print(1, flush=True); "
+                              "time.sleep(60)", str(w.rb / "master.db")], stdout=subprocess.PIPE)
+    try:
+        other.stdout.readline()
+        with pytest.raises(rd.RekordboxOpen, match="Another app"):
+            w.send()
+    finally:
+        other.kill()
+        other.wait()

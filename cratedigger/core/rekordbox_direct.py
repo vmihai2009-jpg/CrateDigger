@@ -3,7 +3,7 @@
 Rules
   * Only while rekordbox is closed: it keeps its library in memory and would overwrite, or trip over, our changes.
   * master.db and masterPlaylists6.xml are backed up first. A send is all or nothing: if anything goes wrong, the backup
-    goes back. undo() does the same later, as long as nothing has changed the library since.
+    goes back. If CrateDigger dies halfway, a marker in the backup says so, and recover() puts it back. undo() does the same later, as long as nothing has changed the library since.
   * Only ever adds. No song, cue, grid or playlist that is already there is changed or removed.
   * A song rekordbox knows is recognised by its file (also the copies in ~/Tracks made before 0.4.9), so it keeps its cues.
   * New songs carry no BPM, key, grid or waveform: rekordbox works those out itself when it analyses them.
@@ -18,7 +18,9 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 import unicodedata
+import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -38,6 +40,10 @@ KEEP_BACKUPS = 5
 MAJOR_VERSIONS = ("6", "7")
 DB_VERSION = "6000"
 SAME_LENGTH_S = 2
+SEND_TAKES_S = 60                       # the library's files are written within this time of the marker
+STARTED = "started.json"                # in a backup: a send or restore began and did not finish
+AFTER = "after.json"                    # in a backup: the send finished, and this is what undo() needs
+KEPT = "kept.json"                      # in a backup: never finished, and too late to put back by itself
 
 
 class RekordboxError(Exception):
@@ -50,6 +56,10 @@ class RekordboxOpen(RekordboxError):
 
 class Changed(RekordboxError):
     """What would be added is no longer what the user was shown."""
+
+
+class Unfinished(RekordboxError):
+    """An earlier send was cut off halfway: call recover() first."""
 
 
 class Unsupported(RekordboxError):
@@ -94,6 +104,11 @@ class Item:
     similar_path: str = ""
     note: str = ""                      # another version may be there already
 
+    def song(self, use_similar: bool = True) -> str:
+        """Which song in rekordbox this is or becomes: two of ours can be the same one."""
+        own = self.song_id is None or (self.state == "similar" and not use_similar)
+        return path_key(self.path) if own else self.song_id
+
 
 @dataclass
 class Plan:
@@ -104,11 +119,15 @@ class Plan:
     not_in_library: int
 
     def count(self, *states: str) -> int:
-        return sum(i.state in states for i in self.items)
+        return len({i.song() for i in self.items if i.state in states})
+
+    def adds(self, use_similar: bool = True) -> int:
+        """How many songs the rekordbox playlist gets."""
+        return len({i.song(use_similar) for i in self.items if i.state in ("known", "similar", "new")})
 
     @property
     def to_add(self) -> int:
-        return self.count("known", "similar", "new")
+        return self.adds()
 
 
 def path_key(path: str) -> str:
@@ -122,6 +141,25 @@ def is_open() -> bool:
     except (OSError, subprocess.TimeoutExpired):
         log.exception("cannot tell whether rekordbox is running")
         raise RekordboxError("CrateDigger could not check whether rekordbox is closed.")
+
+
+def _check_free(folder: Path) -> None:
+    """rekordbox must be closed, and nothing else may have its library open."""
+    if is_open():
+        raise RekordboxOpen("Rekordbox is open.")
+    try:
+        out = subprocess.run(["lsof", "-F", "pc", "--", str(folder / DB)], capture_output=True, text=True, timeout=20).stdout
+    except FileNotFoundError:
+        return
+    except (OSError, subprocess.TimeoutExpired):
+        log.exception("cannot tell who uses the rekordbox library")
+        raise RekordboxError("CrateDigger could not check whether another app is using the rekordbox library.")
+    pid = 0
+    for line in out.splitlines():
+        if line[:1] == "p":
+            pid = int(line[1:])
+        elif line[:1] == "c" and pid != os.getpid():
+            raise RekordboxOpen(f"Another app is still using the rekordbox library: {line[1:]}.")
 
 
 def prepare(progress=None) -> None:
@@ -261,44 +299,80 @@ def send(db: Database, requests: list[tuple[int, str | None]], *, use_similar: b
     "left_out": [text], "notes": [text], "backup": path}."""
     prepare()
     with _lock:
-        if is_open():
-            raise RekordboxOpen("Rekordbox is open.")
         folder = folder or library_folder()
-        backup = _back_up(folder, backups or config.APP_DIR / "rekordbox-backups")
+        backups = backups or config.APP_DIR / "rekordbox-backups"
+        if unfinished(backups):
+            raise Unfinished("The last send was cut off halfway, so the library has to be put back first.")
+        _check_free(folder)
+        backup = _back_up(folder, backups)
+        writing = False
         try:
             with _opened(folder) as rb:
                 try:
                     result, sent, targets = _add(db, rb, requests, use_similar, expected)
+                    undo_info = _undo_info(db, sent)
                     if is_open():
                         raise RekordboxOpen("Rekordbox was opened in the meantime.")
+                    _mark(folder, backup)
+                    writing = True
                 except Exception:
-                    rb.rollback()  # nothing has been written yet
+                    rb.rollback()
                     raise
                 rb.commit()
             _verify(folder, targets)
-        except RekordboxError:
-            shutil.rmtree(backup, ignore_errors=True)
-            raise
+            _write(backup / AFTER, {"folder": str(folder), "files": _fingerprint(folder), **undo_info})
+            (backup / STARTED).unlink()
         except Exception as e:
+            if not writing:
+                shutil.rmtree(backup, ignore_errors=True)
+                if isinstance(e, RekordboxError):
+                    raise
+                log.exception("sending to rekordbox failed")
+                raise RekordboxError(f"Sending did not work, and your rekordbox library was not changed. ({e})")
             log.exception("sending to rekordbox failed")
-            if is_open():  # opened between our two last steps: putting files back under it would do harm
-                raise RekordboxError(f"Sending did not finish ({e}). Your library from before is kept in {backup}.")
-            _restore(folder, backup)
-            raise RekordboxError(f"Sending did not work, so your rekordbox library was put back as it was. ({e})")
-        with db.tx() as c:
-            for pid, rb_id, items in sent:
-                c.execute("INSERT OR REPLACE INTO rekordbox_targets(playlist_id, rb_playlist_id) VALUES (?,?)", (pid, rb_id))
-                c.executemany("INSERT OR REPLACE INTO rekordbox_sent(playlist_id, library_id) VALUES (?,?)",
-                              [(pid, i.library_id) for i in items])
-                c.executemany("UPDATE library SET exported_at=COALESCE(exported_at, datetime('now')) WHERE id=? "
-                              "AND library_path=?", [(i.library_id, i.path) for i in items])  # the file keeps its name now
-        (backup / "after.json").write_text(json.dumps(
-            {"folder": str(folder), "files": _fingerprint(folder),
-             "sent": [[pid, i.library_id] for pid, _, items in sent for i in items]}), "utf-8")
+            _put_back_after(e, folder, backup)
+        try:
+            _note_sent(db, sent)
+        except Exception:  # the songs did arrive, so this is no failure
+            log.exception("sent, but not noted")
+            result["notes"].append("The songs are in rekordbox, but CrateDigger could not note that in its own list.")
         _forget_old_backups(backup.parent)
         result["backup"] = str(backup)
         log.info("Sent to rekordbox: %s", result)
         return result
+
+
+def _put_back_after(e: Exception, folder: Path, backup: Path) -> None:
+    """A send went wrong after writing began. Always raises, and says what state the library is in."""
+    (backup / AFTER).unlink(missing_ok=True)
+    try:
+        _check_free(folder)  # putting files back under a running rekordbox would do harm
+        _restore(folder, backup)
+    except Exception as why:
+        log.exception("the rekordbox library was not put back")
+        raise RekordboxError(f"Sending did not finish ({e}), and your rekordbox library could not be put back yet ({why}). "
+                             f"Keep rekordbox closed and open this window again to put it back. The library from before "
+                             f"is safe in {backup}.")
+    shutil.rmtree(backup, ignore_errors=True)
+    raise RekordboxError(f"Sending did not work, so your rekordbox library was put back as it was. ({e})")
+
+
+def _undo_info(db: Database, sent) -> dict:
+    """What our own lists said before this send, for undo()."""
+    had = {tuple(r) for r in db.q("SELECT playlist_id, library_id FROM rekordbox_sent")}
+    return {"sent": sorted({(pid, i.library_id) for pid, _, items in sent for i in items} - had),
+            "targets": [[pid, db.scalar("SELECT rb_playlist_id FROM rekordbox_targets WHERE playlist_id=?", (pid,))]
+                        for pid in dict.fromkeys(pid for pid, _, _ in sent)]}
+
+
+def _note_sent(db: Database, sent) -> None:
+    with db.tx() as c:
+        for pid, rb_id, items in sent:
+            c.execute("INSERT OR REPLACE INTO rekordbox_targets(playlist_id, rb_playlist_id) VALUES (?,?)", (pid, rb_id))
+            c.executemany("INSERT OR REPLACE INTO rekordbox_sent(playlist_id, library_id) VALUES (?,?)",
+                          [(pid, i.library_id) for i in items])
+            c.executemany("UPDATE library SET exported_at=COALESCE(exported_at, datetime('now')) WHERE id=? "
+                          "AND library_path=?", [(i.library_id, i.path) for i in items])  # the file keeps its name now
 
 
 def _add(db: Database, rb, requests, use_similar: bool, expected: list[int] | None):
@@ -309,7 +383,7 @@ def _add(db: Database, rb, requests, use_similar: bool, expected: list[int] | No
         if target_id is not None and snap.target(target_id) is None:
             raise Changed("A playlist you chose is no longer in rekordbox. Please choose again.")
     plans = [plan(db, snap, pid, target_id) for pid, target_id in requests]  # all compared with rekordbox as it was
-    if expected is not None and [p.to_add for p in plans] != list(expected):
+    if expected is not None and [p.adds(use_similar) for p in plans] != list(expected):
         raise Changed("Something changed in rekordbox or in your library since. Please check the numbers again.")
     for p in plans:
         pid, target_id = p.playlist_id, p.target_id
@@ -324,6 +398,7 @@ def _add(db: Database, rb, requests, use_similar: bool, expected: list[int] | No
             target_id = str(rb.create_playlist(p.name).ID)
         members = snap.members.setdefault(target_id, set())
         added = 0
+        in_xml = rb.playlist_xml.get(target_id) is not None  # an older one may be missing there without harm
         for i in items:
             sid = i.song_id
             if sid is None or (i.similar_path and i.state == "similar" and not use_similar):
@@ -335,9 +410,9 @@ def _add(db: Database, rb, requests, use_similar: bool, expected: list[int] | No
                 rb.add_to_playlist(target_id, sid)
                 members.add(sid)
                 added += 1
-        targets[target_id] = len(members)
+        targets[target_id] = (len(members), in_xml)
         placed += added
-        lists.append({"name": rb.get_playlist(ID=target_id).Name, "added": added, "already": len(items) - added})
+        lists.append({"name": rb.get_playlist(ID=target_id).Name, "added": added, "already": len({i.song(use_similar) for i in items}) - added})
         sent.append((pid, target_id, items))
     if not sent:
         raise RekordboxError("None of these songs can be sent.")
@@ -352,7 +427,10 @@ def _new_song(db: Database, rb, item: Item) -> str:
     def named(find, add, name):
         if not name:
             return None
-        row = find(Name=name).first()
+        row = find(Name=name).filter_by(rb_local_deleted=0).first()
+        if row is None and find(Name=name).first() is not None:
+            row = add(f"{name} {uuid.uuid4()}")  # one that was deleted in rekordbox still holds the name
+            row.Name = name
         return (row if row is not None else add(name)).ID
     year = str(r["year"] or "")[:4]
     c = rb.add_content(
@@ -367,15 +445,15 @@ def _new_song(db: Database, rb, item: Item) -> str:
     return str(c.ID)
 
 
-def _verify(folder: Path, targets: dict[str, int]) -> None:
+def _verify(folder: Path, targets: dict[str, tuple]) -> None:
     from sqlalchemy import text
     with _opened(folder) as rb:
         said = rb.session.execute(text("PRAGMA quick_check")).scalar()
         if said != "ok":
             raise RuntimeError(f"the library check said: {said}")
         s = _snapshot(rb)
-        for tid, n in targets.items():
-            if len(s.members.get(tid, ())) != n or rb.playlist_xml.get(tid) is None:
+        for tid, (n, in_xml) in targets.items():
+            if len(s.members.get(tid, ())) != n or (in_xml and rb.playlist_xml.get(tid) is None):
                 raise RuntimeError("a playlist did not arrive completely")
 
 
@@ -402,37 +480,95 @@ def _back_up(folder: Path, root: Path) -> Path:
     return dest
 
 
+def _write(path: Path, data: dict) -> None:
+    """All of it on the disk, or nothing."""
+    tmp = path.with_suffix(".part")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+def _mark(folder: Path, backup: Path) -> None:
+    _write(backup / STARTED, {"folder": str(folder), "at": time.time()})
+
+
 def _restore(folder: Path, backup: Path) -> None:
+    _mark(folder, backup)
+    parts = []
+    try:
+        for name in FILES:  # copy everything first: a full disk must not leave half a library
+            if (backup / name).exists():
+                tmp = folder / (name + ".cdpart")
+                parts.append((tmp, folder / name))
+                shutil.copy2(backup / name, tmp)
+    except OSError:
+        for tmp, _ in parts:
+            tmp.unlink(missing_ok=True)
+        raise
     for name in (DB + "-wal", DB + "-shm"):  # leftovers of the changed library must not be applied to the old one
         (folder / name).unlink(missing_ok=True)
-    for name in FILES:
-        if (backup / name).exists():
-            tmp = folder / (name + ".cdpart")
-            shutil.copy2(backup / name, tmp)
-            os.replace(tmp, folder / name)
+    for tmp, final in parts:
+        os.replace(tmp, final)
+    (backup / STARTED).unlink()
     log.info("Rekordbox library restored from %s", backup)
 
 
 def _forget_old_backups(root: Path) -> None:
-    for old in sorted(p for p in root.iterdir() if p.is_dir())[:-KEEP_BACKUPS]:
+    done = [p for p in root.iterdir() if p.is_dir() and not (p / STARTED).exists() and not (p / KEPT).exists()]
+    for old in sorted(done)[:-KEEP_BACKUPS]:
         shutil.rmtree(old, ignore_errors=True)
+
+
+def unfinished(backups: Path | None = None) -> Path | None:
+    """The backup of a send that was cut off halfway, if there is one: offer to recover() before anything else."""
+    root = backups or config.APP_DIR / "rekordbox-backups"
+    found = sorted(root.glob("*/" + STARTED))
+    return found[0].parent if found else None
+
+
+def recover(backup: Path | str) -> None:
+    """Put back the library from before a send that was cut off. Refused, once, if rekordbox used the library since."""
+    backup = Path(backup)
+    with _lock:
+        started = json.loads((backup / STARTED).read_text("utf-8"))
+        folder = Path(started["folder"])
+        _check_free(folder)
+        newest = max((folder / n).stat().st_mtime for n in FILES if (folder / n).exists())
+        if newest > started["at"] + SEND_TAKES_S:
+            os.replace(backup / STARTED, backup / KEPT)
+            raise RekordboxError("Rekordbox has changed its library since that send was cut off, so CrateDigger leaves it "
+                                 f"as it is. The library from before is kept in {backup}.")
+        try:
+            _restore(folder, backup)
+        except OSError as e:
+            raise RekordboxError(f"The library could not be put back yet ({e}). It is safe in {backup}.")
+        shutil.rmtree(backup, ignore_errors=True)
 
 
 def undo(db: Database, backup: Path | str) -> None:
     """Take a send back by restoring the library from before it. Refused once anything else changed the library."""
     backup = Path(backup)
     with _lock:
-        if is_open():
-            raise RekordboxOpen("Rekordbox is open.")
         try:
-            after = json.loads((backup / "after.json").read_text("utf-8"))
+            after = json.loads((backup / AFTER).read_text("utf-8"))
         except (OSError, ValueError):
             raise RekordboxError("The backup of this send is no longer there.")
         folder = Path(after["folder"])
+        _check_free(folder)
         if _fingerprint(folder) != after["files"]:
             raise RekordboxError("Rekordbox has changed its library since, so going back would lose that. "
                                  "Remove the songs in rekordbox instead.")
-        _restore(folder, backup)
-        (backup / "after.json").unlink()
+        try:
+            _restore(folder, backup)
+        except OSError as e:
+            raise RekordboxError(f"The library could not be put back ({e}). The one from before is safe in {backup}.")
+        (backup / AFTER).unlink()
         with db.tx() as c:
             c.executemany("DELETE FROM rekordbox_sent WHERE playlist_id=? AND library_id=?", after["sent"])
+            for pid, before in after["targets"]:
+                if before is None:
+                    c.execute("DELETE FROM rekordbox_targets WHERE playlist_id=?", (pid,))
+                else:
+                    c.execute("UPDATE rekordbox_targets SET rb_playlist_id=? WHERE playlist_id=?", (before, pid))
