@@ -631,3 +631,23 @@ def test_an_undo_that_was_cut_off_is_finished(w, monkeypatch):
             rd.undo(w.db, b)
     rd.recover(rd.unfinished(w.backups))
     assert digest(w.rb) == before and not w.db.scalar("SELECT COUNT(*) FROM rekordbox_sent")
+
+
+def test_cut_off_while_replacing_a_damaged_library(w, tmp_path, monkeypatch):
+    class Cut(BaseException):
+        pass
+
+    def cut(*a):
+        raise Cut
+    w.song("A")
+    before = digest(w.rb)
+    crash(tmp_path)
+    b, bad = rd.unfinished(w.backups), b"x" * 5000
+    (w.rb / "master.db").write_bytes(bad)
+    with monkeypatch.context() as m:
+        m.setattr(rd.os, "replace", cut)
+        with pytest.raises(Cut):
+            rd.recover(b)
+    (w.rb / "master.db").unlink()                   # even then
+    rd.recover(b)
+    assert digest(w.rb) == before and (b / "damaged" / "master.db").read_bytes() == bad

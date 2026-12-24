@@ -231,6 +231,8 @@ def library_folder() -> Path:
 @contextmanager
 def _opened(folder: Path):
     from pyrekordbox.masterdb import MasterDatabase
+    if not (folder / DB).is_file():
+        raise Damaged(f"The rekordbox library is missing from {folder}.")
     try:
         rb = MasterDatabase(path=folder / DB, db_dir=folder)
     except Exception as e:
@@ -682,15 +684,18 @@ def _replace(folder: Path, backup: Path, *names: str, aside: Path | None = None)
                 tmp = folder / (name + ".cdpart")
                 parts.append((tmp, folder / name))
                 shutil.copy2(backup / name, tmp)
+        if aside:
+            aside.mkdir(exist_ok=True)
+            for name in (DB, DB + "-wal"):
+                if (folder / name).exists() and not (aside / name).exists():    # there already: we were cut off here
+                    shutil.copy2(folder / name, aside / name)
     except OSError:
         for tmp, _ in parts:
             tmp.unlink(missing_ok=True)
         raise
     if aside:
-        aside.mkdir(exist_ok=True)
-        for name in (DB, DB + "-wal", DB + "-shm"):     # what is left of it must not be applied to the old one
-            if (folder / name).exists():
-                shutil.move(folder / name, aside / name)
+        for name in (DB + "-wal", DB + "-shm"):     # what is left of it must not be applied to the old one
+            (folder / name).unlink(missing_ok=True)
     for tmp, final in parts:
         os.replace(tmp, final)
 
